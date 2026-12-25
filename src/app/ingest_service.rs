@@ -376,26 +376,20 @@ fn run_ingest_csv_zip(
     let mut writer = BatchWriter::new(conn, batch_size)?;
 
     for idx in entry_indices {
-        let (name, data) = {
-            let mut entry = archive
-                .by_index(idx)
-                .map_err(anyhow::Error::from)
-                .context("failed to open csv entry from zip")?;
-            let name = match std::str::from_utf8(entry.name_raw()) {
-                Ok(s) => s.to_string(),
-                Err(_) => entry.name().to_string(),
-            };
-            let mut buf = Vec::with_capacity(entry.size() as usize);
-            std::io::copy(&mut entry, &mut buf)
-                .with_context(|| format!("failed to read csv entry {name}"))?;
-            (name, buf)
+        let entry = archive
+            .by_index(idx)
+            .map_err(anyhow::Error::from)
+            .context("failed to open csv entry from zip")?;
+        let name = match std::str::from_utf8(entry.name_raw()) {
+            Ok(s) => s.to_string(),
+            Err(_) => entry.name().to_string(),
         };
         let Some(type_id) = type_id_from_csv_filename(&name) else {
             continue;
         };
         files_processed += 1;
         process_csv_stream(
-            BufReader::new(std::io::Cursor::new(data)),
+            BufReader::new(entry),
             &type_id,
             &mut writer,
             &mut watermarks,
@@ -404,7 +398,8 @@ fn run_ingest_csv_zip(
             &mut processed,
             &mut errors_count,
             &mut rows_skipped_by_watermark,
-        )?;
+        )
+        .with_context(|| format!("failed to ingest csv entry {name}"))?;
     }
 
     writer.flush()?;
@@ -482,7 +477,7 @@ fn run_ingest_csv_dir(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_csv_stream<R: BufRead + 'static>(
+fn process_csv_stream<R: BufRead>(
     reader: R,
     type_id: &str,
     writer: &mut BatchWriter<'_>,
