@@ -207,7 +207,6 @@ const FORBIDDEN_TOKENS: &[&str] = &[
     "DELETE",
     "MERGE",
     "UPSERT",
-    "REPLACE",
     "TRUNCATE",
     "CREATE",
     "DROP",
@@ -234,18 +233,23 @@ const FORBIDDEN_TOKENS: &[&str] = &[
 ];
 
 fn validate_select_sql(sql: &str) -> Result<()> {
-    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let trimmed = sql.trim();
     if trimmed.is_empty() {
         bail!("query must not be empty");
     }
 
-    let stripped = strip_strings_and_comments(trimmed)?;
+    let stripped_raw = strip_strings_and_comments(trimmed)?;
+    let stripped = stripped_raw.trim();
+    let stripped = stripped.strip_suffix(';').unwrap_or(stripped).trim();
+    if stripped.is_empty() {
+        bail!("query must not be empty");
+    }
 
     if stripped.contains(';') {
         bail!("multiple SQL statements are not allowed");
     }
 
-    let first_token = leading_keyword(&stripped)
+    let first_token = leading_keyword(stripped)
         .ok_or_else(|| anyhow!("failed to determine SQL statement type"))?;
     if first_token != "select" && first_token != "with" {
         bail!("only SELECT statements are allowed");
@@ -265,74 +269,181 @@ fn validate_select_sql(sql: &str) -> Result<()> {
     Ok(())
 }
 
-/// Replace string literals with empty strings and remove SQL comments so that
-/// keyword scanning does not match content inside quotes or comments.
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+fn match_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut j = start + 1;
+    if j < bytes.len() && bytes[j] == b'$' {
+        return Some(j);
+    }
+    let first = *bytes.get(j)?;
+    if !(first.is_ascii_alphabetic() || first == b'_' || first >= 0x80) {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'$' {
+            return Some(j);
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80 {
+            j += 1;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// Replace string literals with `''`, mask double-quoted identifiers with
+/// `"ident"`, and remove SQL comments (including nested block comments) so that
+/// keyword and multi-statement scanning cannot be bypassed or falsely tripped.
 fn strip_strings_and_comments(sql: &str) -> Result<String> {
-    let mut out = String::with_capacity(sql.len());
+    let mut out = Vec::with_capacity(sql.len());
     let bytes = sql.as_bytes();
     let mut i = 0;
+
     while i < bytes.len() {
-        let c = bytes[i] as char;
-        // Line comment
-        if c == '-' && i + 1 < bytes.len() && bytes[i + 1] as char == '-' {
-            while i < bytes.len() && bytes[i] as char != '\n' {
+        let b = bytes[i];
+
+        // Line comment: -- ... \n
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
+            out.push(b' ');
             continue;
         }
-        // Block comment
-        if c == '/' && i + 1 < bytes.len() && bytes[i + 1] as char == '*' {
+
+        // Nested block comment: /* /* ... */ */
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] as char == '*' && bytes[i + 1] as char == '/') {
-                i += 1;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
-            if i + 1 >= bytes.len() {
+            if depth > 0 {
                 bail!("unterminated block comment");
             }
+            out.push(b' ');
+            continue;
+        }
+
+        // Postgres/DuckDB escape string literal: E'...' or e'...'
+        if (b == b'E' || b == b'e')
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'\''
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+        {
             i += 2;
-            continue;
-        }
-        // Single-quoted string (with '' escape)
-        if c == '\'' {
-            i += 1;
+            let mut closed = false;
             while i < bytes.len() {
-                if bytes[i] as char == '\'' {
-                    if i + 1 < bytes.len() && bytes[i + 1] as char == '\'' {
+                if bytes[i] == b'\\' {
+                    if i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    bail!("unterminated string literal");
+                }
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
                         i += 2;
                         continue;
                     }
                     i += 1;
+                    closed = true;
                     break;
                 }
                 i += 1;
             }
-            out.push_str("''");
+            if !closed {
+                bail!("unterminated string literal");
+            }
+            out.extend_from_slice(b"''");
             continue;
         }
-        // Double-quoted identifier (with "" escape)
-        if c == '"' {
-            out.push('"');
+
+        // Single-quoted string literal (with '' escape)
+        if b == b'\'' {
             i += 1;
+            let mut closed = false;
             while i < bytes.len() {
-                if bytes[i] as char == '"' {
-                    if i + 1 < bytes.len() && bytes[i + 1] as char == '"' {
-                        out.push_str("\"\"");
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
                         i += 2;
                         continue;
                     }
-                    out.push('"');
                     i += 1;
+                    closed = true;
                     break;
                 }
-                out.push(bytes[i] as char);
                 i += 1;
             }
+            if !closed {
+                bail!("unterminated string literal");
+            }
+            out.extend_from_slice(b"''");
             continue;
         }
-        out.push(c);
+
+        // Dollar-quoted string literal: $$...$$ or $tag$...$tag$
+        if b == b'$' {
+            if let Some(tag_end) = match_dollar_quote_tag(bytes, i) {
+                let delim = &bytes[i..=tag_end];
+                let search_start = tag_end + 1;
+                let rel_pos = bytes[search_start..]
+                    .windows(delim.len())
+                    .position(|w| w == delim)
+                    .ok_or_else(|| anyhow!("unterminated dollar-quoted string"))?;
+                i = search_start + rel_pos + delim.len();
+                out.extend_from_slice(b"''");
+                continue;
+            }
+        }
+
+        // Double-quoted identifier (with "" escape), masked so quoted aliases
+        // like AS "set" do not trigger keyword blacklists.
+        if b == b'"' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                bail!("unterminated double-quoted identifier");
+            }
+            out.extend_from_slice(b"\"ident\"");
+            continue;
+        }
+
+        out.push(b);
         i += 1;
     }
-    Ok(out)
+
+    String::from_utf8(out).map_err(|e| anyhow!("invalid UTF-8 after SQL lexing: {e}"))
 }
 
 fn contains_word(haystack_upper: &str, word_upper: &str) -> bool {
@@ -358,10 +469,15 @@ fn contains_word(haystack_upper: &str, word_upper: &str) -> bool {
 }
 
 fn leading_keyword(sql: &str) -> Option<String> {
-    sql.split_whitespace()
-        .next()
-        .map(|token| token.trim_start_matches('(').trim_end_matches(';').trim())
-        .map(str::to_ascii_lowercase)
+    let rest = sql.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+    let end = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if end == 0 {
+        return None;
+    }
+    Some(rest[..end].to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -372,7 +488,33 @@ mod tests {
     fn allows_select() {
         validate_select_sql("SELECT * FROM records").unwrap();
         validate_select_sql("  select 1  ").unwrap();
+        validate_select_sql("SELECT 1;").unwrap();
+        validate_select_sql("SELECT 1; -- trailing comment").unwrap();
+        validate_select_sql("SELECT 1; /* trailing comment */").unwrap();
+        validate_select_sql("(SELECT 1)").unwrap();
         validate_select_sql("WITH t AS (SELECT 1) SELECT * FROM t").unwrap();
+    }
+
+    #[test]
+    fn allows_replace_scalar_function() {
+        validate_select_sql(
+            "SELECT REPLACE(record_type, 'HKQuantityTypeIdentifier', '') AS metric FROM records LIMIT 5",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn allows_quoted_identifier_matching_forbidden_keyword() {
+        validate_select_sql(r#"SELECT 1 AS "set", 2 AS "update""col""#).unwrap();
+    }
+
+    #[test]
+    fn rejects_empty_and_comment_only_queries() {
+        assert!(validate_select_sql("").is_err());
+        assert!(validate_select_sql("   ").is_err());
+        assert!(validate_select_sql(";").is_err());
+        assert!(validate_select_sql("-- comment only").is_err());
+        assert!(validate_select_sql("/* comment only */").is_err());
     }
 
     #[test]
@@ -395,6 +537,55 @@ mod tests {
     #[test]
     fn rejects_multi_statement() {
         assert!(validate_select_sql("SELECT 1; DELETE FROM records").is_err());
+        assert!(validate_select_sql("SELECT 1; SELECT 2;").is_err());
+        assert!(validate_select_sql("SELECT 1;;").is_err());
+    }
+
+    #[test]
+    fn handles_nested_block_comments() {
+        validate_select_sql("SELECT /* outer /* inner DELETE */ still outer */ 1").unwrap();
+        assert!(validate_select_sql("SELECT /* outer /* inner */ ; DELETE FROM records").is_err());
+        assert!(
+            validate_select_sql("SELECT /* outer /* inner */ outer */ ; DELETE FROM records")
+                .is_err()
+        );
+        assert!(validate_select_sql("/* outer /* inner */ DROP TABLE records").is_err());
+    }
+
+    #[test]
+    fn handles_escape_string_literals() {
+        // Escaped quote inside E'...' stays inside the literal.
+        validate_select_sql(r#"SELECT E'\'' AS q"#).unwrap();
+        validate_select_sql(r#"SELECT e'\'; DELETE FROM records' AS s"#).unwrap();
+        // Escaped backslash before closing quote ends the literal, exposing the 2nd statement.
+        assert!(validate_select_sql(r#"SELECT E'\\'; DELETE FROM records"#).is_err());
+        assert!(validate_select_sql(r#"SELECT E'\''; DELETE FROM records"#).is_err());
+        // Unterminated escape string must fail.
+        assert!(validate_select_sql(r#"SELECT E'unterminated\'"#).is_err());
+        assert!(validate_select_sql(r#"SELECT E'unterminated\"#).is_err());
+        // Keyword ending in 'E' immediately before single-quoted string is not an escape string.
+        validate_select_sql("SELECT CASE'a' WHEN 'a' THEN 1 END").unwrap();
+    }
+
+    #[test]
+    fn handles_dollar_quoted_strings() {
+        validate_select_sql("SELECT $$hello; DELETE FROM records$$ AS s").unwrap();
+        validate_select_sql("SELECT $tag$hello; DROP TABLE records$tag$ AS s").unwrap();
+        assert!(validate_select_sql("SELECT $$hello$$; DELETE FROM records").is_err());
+        assert!(validate_select_sql("SELECT $tag$hello$tag$; DROP TABLE records").is_err());
+        assert!(validate_select_sql("SELECT $$unterminated").is_err());
+        assert!(validate_select_sql("SELECT $tag$unterminated").is_err());
+        // Mismatched tags must fail as unterminated.
+        assert!(validate_select_sql("SELECT $a$hello$b$").is_err());
+    }
+
+    #[test]
+    fn rejects_unterminated_quotes() {
+        assert!(validate_select_sql("SELECT 'unterminated").is_err());
+        assert!(validate_select_sql("SELECT '''").is_err());
+        assert!(validate_select_sql(r#"SELECT 1 AS "unterminated"#).is_err());
+        assert!(validate_select_sql("SELECT 1 AS \"\"\"").is_err());
+        assert!(validate_select_sql("SELECT 1 AS \"\"\"\"").is_ok());
     }
 
     #[test]
@@ -407,7 +598,8 @@ mod tests {
     }
 
     #[test]
-    fn allows_forbidden_word_inside_string_literal() {
+    fn allows_forbidden_word_inside_string_literal_and_utf8() {
         validate_select_sql("SELECT 'INSERT into thing' AS s").unwrap();
+        validate_select_sql("SELECT '我的 iPhone' AS 设备 FROM records").unwrap();
     }
 }
