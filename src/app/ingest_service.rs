@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -9,6 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use duckdb::params;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::domain::{
     IngestConfig, IngestRun, ParsedEntity, RawRecord, RawWorkout, Record, Workout,
@@ -91,9 +92,36 @@ struct IngestErrorLogger {
 pub fn run_ingest(config: IngestConfig) -> Result<IngestReport> {
     let started_at = now_utc_rfc3339();
     let timer = Instant::now();
-    let input = open_input(&config.input_path)?;
+    let mut input = open_input(&config.input_path)?;
     let mut conn = open_db_rw(&config.db_path)?;
     init_schema(&conn)?;
+
+    let bundle_fingerprint = match &mut input {
+        InputSource::CsvZip {
+            archive,
+            entry_indices,
+        } => Some(fingerprint_csv_zip(archive, entry_indices)?),
+        InputSource::CsvDir { csv_files } => Some(fingerprint_csv_dir(csv_files)?),
+        InputSource::Xml(_) | InputSource::Zip { .. } => None,
+    };
+
+    if let Some(ref fp) = bundle_fingerprint {
+        if !config.force && bundle_already_ingested(&conn, fp)? {
+            return Ok(IngestReport {
+                records_inserted: 0,
+                workouts_inserted: 0,
+                records_skipped: 0,
+                errors_count: 0,
+                error_log_path: None,
+                error_log_warning: None,
+                error_log_suppressed: false,
+                elapsed_ms: timer.elapsed().as_millis(),
+                files_processed: 0,
+                rows_skipped_by_watermark: 0,
+                archive_already_ingested: true,
+            });
+        }
+    }
 
     let progress = if config.quiet {
         None
@@ -107,7 +135,6 @@ pub fn run_ingest(config: IngestConfig) -> Result<IngestReport> {
         Some(progress)
     };
 
-    let mut archive_already_ingested = false;
     let ingest_result = match input {
         InputSource::Xml(reader) => run_ingest_reader(
             reader,
@@ -138,39 +165,25 @@ pub fn run_ingest(config: IngestConfig) -> Result<IngestReport> {
         InputSource::CsvZip {
             archive,
             entry_indices,
-        } => {
-            if !config.force && bundle_already_ingested(&conn, &config.input_path)? {
-                archive_already_ingested = true;
-                empty_csv_report()
-            } else {
-                run_ingest_csv_zip(
-                    archive,
-                    entry_indices,
-                    &mut conn,
-                    config.batch_size,
-                    config.force,
-                    progress.as_ref(),
-                    &config.db_path,
-                    config.error_log_path.as_deref(),
-                )?
-            }
-        }
-        InputSource::CsvDir { csv_files } => {
-            if !config.force && bundle_already_ingested(&conn, &config.input_path)? {
-                archive_already_ingested = true;
-                empty_csv_report()
-            } else {
-                run_ingest_csv_dir(
-                    csv_files,
-                    &mut conn,
-                    config.batch_size,
-                    config.force,
-                    progress.as_ref(),
-                    &config.db_path,
-                    config.error_log_path.as_deref(),
-                )?
-            }
-        }
+        } => run_ingest_csv_zip(
+            archive,
+            entry_indices,
+            &mut conn,
+            config.batch_size,
+            config.force,
+            progress.as_ref(),
+            &config.db_path,
+            config.error_log_path.as_deref(),
+        )?,
+        InputSource::CsvDir { csv_files } => run_ingest_csv_dir(
+            csv_files,
+            &mut conn,
+            config.batch_size,
+            config.force,
+            progress.as_ref(),
+            &config.db_path,
+            config.error_log_path.as_deref(),
+        )?,
     };
 
     let finished_at = now_utc_rfc3339();
@@ -183,7 +196,7 @@ pub fn run_ingest(config: IngestConfig) -> Result<IngestReport> {
         records_skipped: ingest_result.records_skipped,
         errors_count: ingest_result.errors_count,
         schema_version: schema_version().to_string(),
-        bundle_fingerprint: None,
+        bundle_fingerprint,
     };
     conn.execute(
         r#"
@@ -221,7 +234,7 @@ pub fn run_ingest(config: IngestConfig) -> Result<IngestReport> {
         elapsed_ms: timer.elapsed().as_millis(),
         files_processed: ingest_result.files_processed,
         rows_skipped_by_watermark: ingest_result.rows_skipped_by_watermark,
-        archive_already_ingested,
+        archive_already_ingested: false,
     })
 }
 
@@ -284,34 +297,90 @@ fn run_ingest_reader<R: BufRead>(
     })
 }
 
-fn empty_csv_report() -> IngestReadReport {
-    IngestReadReport {
-        records_inserted: 0,
-        workouts_inserted: 0,
-        records_skipped: 0,
-        errors_count: 0,
-        error_log_path: None,
-        error_log_warning: None,
-        error_log_suppressed: false,
-        files_processed: 0,
-        rows_skipped_by_watermark: 0,
+fn fingerprint_csv_zip(
+    archive: &mut zip::ZipArchive<File>,
+    entry_indices: &[usize],
+) -> Result<String> {
+    let mut entries: Vec<(String, u64, u32)> = Vec::with_capacity(entry_indices.len());
+    for &idx in entry_indices {
+        let entry = archive
+            .by_index_raw(idx)
+            .map_err(anyhow::Error::from)
+            .context("failed to read zip entry metadata for bundle fingerprint")?;
+        let name = match std::str::from_utf8(entry.name_raw()) {
+            Ok(s) => s.to_string(),
+            Err(_) => entry.name().to_string(),
+        };
+        if type_id_from_csv_filename(&name).is_none() {
+            continue;
+        }
+        entries.push((name, entry.size(), entry.crc32()));
     }
+    entries.sort();
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"csv_zip:v1\0");
+    for (name, size, crc32) in entries {
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(size.to_le_bytes());
+        hasher.update(crc32.to_le_bytes());
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
-fn bundle_already_ingested(conn: &duckdb::Connection, input_path: &Path) -> Result<bool> {
-    // Match by file/directory basename so users can re-run from any cwd.
-    let Some(name) = input_path.file_name().and_then(|n| n.to_str()) else {
-        return Ok(false);
-    };
-    let pattern = format!("%{name}");
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM ingest_runs \
-         WHERE input_path LIKE ?1 \
-           AND (records_inserted > 0 OR workouts_inserted > 0)",
-        params![pattern],
+fn fingerprint_csv_dir(csv_files: &[PathBuf]) -> Result<String> {
+    let mut entries: Vec<(String, &Path)> = Vec::with_capacity(csv_files.len());
+    for path in csv_files {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("invalid csv file name"))?
+            .to_string();
+        if type_id_from_csv_filename(&name).is_none() {
+            continue;
+        }
+        entries.push((name, path.as_path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"csv_dir:v1\0");
+    let mut buf = [0u8; 64 * 1024];
+    for (name, path) in entries {
+        let mut file = File::open(path)
+            .with_context(|| format!("failed to open {} for fingerprinting", path.display()))?;
+        let mut file_hasher = Sha256::new();
+        let mut file_len = 0_u64;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .with_context(|| format!("failed to read {} for fingerprinting", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            file_len += n as u64;
+            file_hasher.update(&buf[..n]);
+        }
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(file_len.to_le_bytes());
+        hasher.update(file_hasher.finalize());
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn bundle_already_ingested(conn: &duckdb::Connection, fingerprint: &str) -> Result<bool> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(\
+            SELECT 1 FROM ingest_runs \
+            WHERE bundle_fingerprint = ?1 \
+              AND (records_inserted > 0 OR workouts_inserted > 0)\
+        )",
+        params![fingerprint],
         |row| row.get(0),
     )?;
-    Ok(count > 0)
+    Ok(exists)
 }
 
 type WatermarkMap = HashMap<String, HashMap<Option<String>, DateTime<Utc>>>;
@@ -807,5 +876,80 @@ mod tests {
         assert_eq!(force_report.rows_skipped_by_watermark, 0);
         assert_eq!(force_report.records_inserted, 4); // rows 1, 2, 6, 9 backfilled
         assert_eq!(force_report.records_skipped, 5); // rows 3, 4, 5, 7, 8 deduped
+    }
+
+    #[test]
+    fn bundle_fingerprint_dedupes_across_renames_detects_edits_and_skips_zero_row_audit() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("fp.db");
+        let csv_name =
+            "HKQuantityTypeIdentifierStepCount_2026-04-21_12-00-00_SimpleHealthExportCSV.csv";
+        let csv_v1 = "sep=,\ntype,sourceName,startDate,endDate,unit,value\n\
+                      HKQuantityTypeIdentifierStepCount,iPhone,2026-04-21 08:00:00 +0000,2026-04-21 08:01:00 +0000,count,100\n";
+        let csv_v2 = "sep=,\ntype,sourceName,startDate,endDate,unit,value\n\
+                      HKQuantityTypeIdentifierStepCount,iPhone,2026-04-21 08:00:00 +0000,2026-04-21 08:01:00 +0000,count,100\n\
+                      HKQuantityTypeIdentifierStepCount,iPhone,2026-04-21 09:00:00 +0000,2026-04-21 09:01:00 +0000,count,200\n";
+
+        // 1. Ingest CSV dir with LIKE wildcards in its directory name (`batch_100%_a`).
+        let dir_a = dir.path().join("batch_100%_a");
+        std::fs::create_dir(&dir_a).unwrap();
+        write_csv(&dir_a, csv_name, csv_v1);
+        let r1 = run_ingest(ingest_config(dir_a.clone(), db_path.clone(), false)).unwrap();
+        assert!(!r1.archive_already_ingested);
+        assert_eq!(r1.records_inserted, 1);
+
+        // 2. Identical content in a differently named directory (and via trailing `/.`) is detected as duplicate
+        //    and MUST NOT insert a zero-row audit entry into `ingest_runs`.
+        let dir_b = dir.path().join("completely_different_name");
+        std::fs::create_dir(&dir_b).unwrap();
+        write_csv(&dir_b, csv_name, csv_v1);
+        let r2 = run_ingest(ingest_config(dir_b.join("."), db_path.clone(), false)).unwrap();
+        assert!(r2.archive_already_ingested);
+        assert_eq!(r2.records_inserted, 0);
+
+        let runs_after_dup: i64 = open_db_rw(&db_path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM ingest_runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            runs_after_dup, 1,
+            "short-circuit must not add an ingest_runs row"
+        );
+
+        // 3. Modified content in the SAME directory (`dir_a`) changes fingerprint and is re-imported.
+        write_csv(&dir_a, csv_name, csv_v2);
+        let r3 = run_ingest(ingest_config(dir_a, db_path.clone(), false)).unwrap();
+        assert!(!r3.archive_already_ingested);
+        assert_eq!(r3.records_inserted, 1);
+        assert_eq!(r3.records_skipped, 1);
+
+        // 4. Zip bundle with LIKE wildcards in filename, then same zip content under another filename.
+        let write_zip = |path: &Path, content: &str| {
+            let file = File::create(path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(csv_name, options).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        };
+        let csv_v3 = "sep=,\ntype,sourceName,startDate,endDate,unit,value\n\
+                      HKQuantityTypeIdentifierStepCount,iPhone,2026-04-21 10:00:00 +0000,2026-04-21 10:01:00 +0000,count,300\n";
+        let zip_a = dir.path().join("export_100%_a.zip");
+        let zip_b = dir.path().join("renamed_bundle.zip");
+        write_zip(&zip_a, csv_v3);
+        write_zip(&zip_b, csv_v3);
+
+        let rz1 = run_ingest(ingest_config(zip_a, db_path.clone(), false)).unwrap();
+        assert!(!rz1.archive_already_ingested);
+        assert_eq!(rz1.records_inserted, 1);
+
+        let rz2 = run_ingest(ingest_config(zip_b, db_path.clone(), false)).unwrap();
+        assert!(rz2.archive_already_ingested);
+
+        let runs_final: i64 = open_db_rw(&db_path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM ingest_runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(runs_final, 3);
     }
 }
