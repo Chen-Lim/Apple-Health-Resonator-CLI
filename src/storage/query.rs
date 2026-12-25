@@ -215,10 +215,7 @@ fn value_ref_to_json(value: ValueRef<'_>) -> Value {
         ValueRef::UBigInt(v) => Value::from(v),
         ValueRef::Float(v) => finite_f64_to_json(f64::from(v)),
         ValueRef::Double(v) => finite_f64_to_json(v),
-        ValueRef::Decimal(d) => {
-            let s = d.to_string();
-            serde_json::from_str::<Value>(&s).unwrap_or_else(|_| Value::from(s))
-        }
+        ValueRef::Decimal(d) => decimal_to_json(&d.to_string()),
         ValueRef::Date32(days) => Value::from(format_date32(days)),
         ValueRef::Timestamp(unit, val) => Value::from(format_timestamp(unit, val)),
         ValueRef::Time64(unit, val) => Value::from(format_time64(unit, val)),
@@ -231,6 +228,81 @@ fn value_ref_to_json(value: ValueRef<'_>) -> Value {
         ValueRef::Blob(bytes) => Value::from(hex::encode(bytes)),
         other => Value::from(format!("{:?}", other)),
     }
+}
+
+fn decimal_to_json(s: &str) -> Value {
+    let trimmed = s.trim();
+    // Exact integer decimals (including e.g. "42.00"): emit JSON integer when
+    // fitting in i64/u64, otherwise keep exact decimal string rather than
+    // rounding through f64.
+    let (int_part, frac_part) = match trimmed.split_once('.') {
+        Some((int_part, frac_part)) => (int_part, frac_part),
+        None => (trimmed, ""),
+    };
+    if frac_part.bytes().all(|b| b == b'0') {
+        if let Ok(n) = int_part.parse::<i64>() {
+            return Value::from(n);
+        }
+        if let Ok(n) = int_part.parse::<u64>() {
+            return Value::from(n);
+        }
+        return Value::from(trimmed);
+    }
+
+    // Fractional decimals: emit as JSON number only when f64 round-trips the
+    // exact decimal value without rounding; otherwise preserve exact text.
+    if let Ok(num) = serde_json::from_str::<Number>(trimmed) {
+        let rendered = num.to_string();
+        if let (Some(orig), Some(roundtrip)) =
+            (canonical_decimal(trimmed), canonical_decimal(&rendered))
+        {
+            if orig == roundtrip {
+                return Value::Number(num);
+            }
+        }
+    }
+    Value::from(trimmed)
+}
+
+/// Canonical `(negative, trimmed_significant_digits, base10_exponent)` for
+/// plain or scientific-notation decimal strings.
+fn canonical_decimal(s: &str) -> Option<(bool, String, i64)> {
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let (mantissa, exp) = match rest.find(['e', 'E']) {
+        Some(pos) => (&rest[..pos], rest[pos + 1..].parse::<i64>().ok()?),
+        None => (rest, 0),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let mut scale = exp.checked_sub(i64::try_from(frac_part.len()).ok()?)?;
+
+    let trimmed_leading = digits.trim_start_matches('0');
+    if trimmed_leading.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let trimmed = trimmed_leading.trim_end_matches('0');
+    let trailing_zeros = trimmed_leading.len() - trimmed.len();
+    scale = scale.checked_add(i64::try_from(trailing_zeros).ok()?)?;
+
+    Some((neg, trimmed.to_string(), scale))
 }
 
 fn finite_f64_to_json(v: f64) -> Value {
@@ -278,6 +350,9 @@ fn format_time64(unit: TimeUnit, val: i64) -> String {
     if let Some(nanos) = total_nanos {
         let secs = u32::try_from(nanos / 1_000_000_000).ok();
         let subsec_nanos = (nanos % 1_000_000_000) as u32;
+        if secs == Some(86_400) && subsec_nanos == 0 {
+            return "24:00:00".to_string();
+        }
         if let Some(time) =
             secs.and_then(|s| NaiveTime::from_num_seconds_from_midnight_opt(s, subsec_nanos))
         {
@@ -427,6 +502,76 @@ fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
 
+fn is_bin_digit(b: &u8) -> bool {
+    *b == b'0' || *b == b'1'
+}
+
+fn consume_digits(bytes: &[u8], i: &mut usize, is_digit: fn(&u8) -> bool) {
+    while *i < bytes.len() {
+        if is_digit(&bytes[*i]) {
+            *i += 1;
+        } else if bytes[*i] == b'_' && bytes.get(*i + 1).is_some_and(is_digit) {
+            *i += 2;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Consume a DuckDB/PostgreSQL numeric literal (decimal, float with exponent,
+/// underscore-separated digits, `0x...` hex, or `0b...` binary) starting at
+/// `start`, where `bytes[start]` is an ASCII digit or `.` followed by a digit.
+fn scan_numeric_literal(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+
+    if bytes[i] == b'0' && i + 1 < bytes.len() {
+        let prefix = bytes[i + 1];
+        if (prefix == b'x' || prefix == b'X')
+            && (bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+                || (bytes.get(i + 2) == Some(&b'_')
+                    && bytes.get(i + 3).is_some_and(u8::is_ascii_hexdigit)))
+        {
+            i += 2;
+            consume_digits(bytes, &mut i, u8::is_ascii_hexdigit);
+            return i;
+        }
+        if (prefix == b'b' || prefix == b'B')
+            && (bytes.get(i + 2).is_some_and(is_bin_digit)
+                || (bytes.get(i + 2) == Some(&b'_') && bytes.get(i + 3).is_some_and(is_bin_digit)))
+        {
+            i += 2;
+            consume_digits(bytes, &mut i, is_bin_digit);
+            return i;
+        }
+    }
+
+    if bytes[i].is_ascii_digit() {
+        consume_digits(bytes, &mut i, u8::is_ascii_digit);
+    }
+
+    // Optional fractional part (avoid consuming `..` range operator).
+    if i < bytes.len() && bytes[i] == b'.' && bytes.get(i + 1) != Some(&b'.') {
+        i += 1;
+        if i < bytes.len() && bytes[i].is_ascii_digit() {
+            consume_digits(bytes, &mut i, u8::is_ascii_digit);
+        }
+    }
+
+    // Optional exponent: [eE][+-]?[0-9](_?[0-9])*
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut exp_idx = i + 1;
+        if exp_idx < bytes.len() && (bytes[exp_idx] == b'+' || bytes[exp_idx] == b'-') {
+            exp_idx += 1;
+        }
+        if exp_idx < bytes.len() && bytes[exp_idx].is_ascii_digit() {
+            i = exp_idx;
+            consume_digits(bytes, &mut i, u8::is_ascii_digit);
+        }
+    }
+
+    i
+}
+
 fn match_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
     if bytes.get(start) != Some(&b'$') {
         return None;
@@ -524,6 +669,16 @@ fn strip_strings_and_comments(sql: &str) -> Result<String> {
                 bail!("unterminated string literal");
             }
             out.extend_from_slice(b"''");
+            continue;
+        }
+
+        // Numeric literal, consumed whole so exponent (`1e2`), underscore
+        // (`1_000`), hex (`0x1a`), or binary (`0b10`) suffixes are not mis-lexed
+        // as identifiers that swallow a following `$` dollar-quote delimiter.
+        if b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            let end = scan_numeric_literal(bytes, i);
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
             continue;
         }
 
@@ -745,8 +900,19 @@ mod tests {
         validate_select_sql("SELECT col$a$b FROM records").unwrap();
         assert!(validate_select_sql("SELECT a$$; DELETE FROM records; -- $$").is_err());
         assert!(validate_select_sql("SELECT x$a$; DELETE FROM records; -- $a$").is_err());
-        // After a numeric literal, `$$` starts a real dollar-quoted string in DuckDB.
+        // After a numeric literal (including exponent/underscore/hex/binary
+        // forms), `$$` starts a real dollar-quoted string in DuckDB.
         assert!(validate_select_sql("SELECT 1$$ ' $$ ; DELETE FROM records -- '").is_err());
+        assert!(validate_select_sql("SELECT 1e2$$ ' $$ ; DELETE FROM records -- '").is_err());
+        assert!(validate_select_sql("SELECT 1.5e+2$$ ' $$ ; DELETE FROM records -- '").is_err());
+        assert!(validate_select_sql("SELECT .5e-2$$ ' $$ ; DELETE FROM records -- '").is_err());
+        assert!(validate_select_sql("SELECT 1_000$$ ' $$ ; DELETE FROM records -- '").is_err());
+        assert!(validate_select_sql("SELECT 0x1a$$ ' $$ ; DELETE FROM records -- '").is_err());
+        assert!(validate_select_sql("SELECT 0b10_1$$ ' $$ ; DELETE FROM records -- '").is_err());
+        // Trailing invalid numeric suffix (`1_`, `1e`) starts an identifier `_$$` / `e$$`.
+        assert!(validate_select_sql("SELECT 1_$$; DELETE FROM records; -- $$").is_err());
+        assert!(validate_select_sql("SELECT 1e$$; DELETE FROM records; -- $$").is_err());
+        assert!(validate_select_sql(r#"SELECT 1E'\''; DELETE FROM records"#).is_err());
     }
 
     #[test]
@@ -819,13 +985,18 @@ mod tests {
                 SUM(v) AS sum_hugeint_fits_i64,
                 CAST('170141183460469231731687303715884105727' AS HUGEINT) AS hugeint_overflow,
                 CAST(123.45 AS DECIMAL(10, 2)) AS dec_val,
-                CAST(42 AS DECIMAL(10, 0)) AS dec_int,
+                CAST(42.00 AS DECIMAL(10, 2)) AS dec_int,
+                CAST(9223372036854775807 AS DECIMAL(20, 0)) AS dec_i64_max,
+                CAST('0.000001' AS DECIMAL(10, 6)) AS dec_small_exact,
+                CAST('12345678901234567890.12345678' AS DECIMAL(28, 8)) AS dec_high_prec_frac,
+                CAST('100000000000000000001' AS DECIMAL(22, 0)) AS dec_high_prec_int,
                 DATE '2024-03-01' AS d_post,
                 DATE '1969-12-31' AS d_pre,
                 TIMESTAMP '2024-03-01 12:34:56' AS ts_sec,
                 TIMESTAMP '2024-03-01 12:34:56.123456' AS ts_us,
                 TIME '08:30:00' AS t_sec,
                 TIME '08:30:15.250000' AS t_us,
+                TIME '24:00:00' AS t_eod,
                 INTERVAL '1 year 2 months 3 days 4 hours 5 minutes 6 seconds' AS iv_full,
                 INTERVAL '0 seconds' AS iv_zero,
                 INTERVAL '-1 hour 30 minutes' AS iv_neg,
@@ -849,6 +1020,24 @@ mod tests {
         assert_eq!(row.get("dec_val").and_then(Value::as_f64), Some(123.45));
         assert!(row.get("dec_val").is_some_and(Value::is_number));
         assert_eq!(row.get("dec_int").and_then(Value::as_i64), Some(42));
+        assert_eq!(
+            row.get("dec_i64_max").and_then(Value::as_i64),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            row.get("dec_small_exact").and_then(Value::as_f64),
+            Some(0.000001)
+        );
+        assert!(row.get("dec_small_exact").is_some_and(Value::is_number));
+        // High-precision decimals that would be rounded by f64 stay exact strings.
+        assert_eq!(
+            row.get("dec_high_prec_frac"),
+            Some(&Value::from("12345678901234567890.12345678"))
+        );
+        assert_eq!(
+            row.get("dec_high_prec_int"),
+            Some(&Value::from("100000000000000000001"))
+        );
         assert_eq!(row.get("d_post"), Some(&Value::from("2024-03-01")));
         assert_eq!(row.get("d_pre"), Some(&Value::from("1969-12-31")));
         assert_eq!(
@@ -861,6 +1050,7 @@ mod tests {
         );
         assert_eq!(row.get("t_sec"), Some(&Value::from("08:30:00")));
         assert_eq!(row.get("t_us"), Some(&Value::from("08:30:15.250000")));
+        assert_eq!(row.get("t_eod"), Some(&Value::from("24:00:00")));
         assert_eq!(
             row.get("iv_full"),
             Some(&Value::from("1 year 2 months 3 days 04:05:06"))
@@ -886,6 +1076,10 @@ mod tests {
         );
         assert_eq!(value_ref_to_json(ValueRef::Float(f32::NAN)), Value::Null);
         // Out-of-range Time64 seconds must fall back instead of wrapping modulo 2^32.
+        assert_eq!(
+            value_ref_to_json(ValueRef::Time64(TimeUnit::Microsecond, 86_400_000_001)),
+            Value::from("Time64(Microsecond, 86400000001)")
+        );
         let wrapping_nanos = (1_i64 << 32) * 1_000_000_000;
         assert_eq!(
             value_ref_to_json(ValueRef::Time64(TimeUnit::Nanosecond, wrapping_nanos)),
