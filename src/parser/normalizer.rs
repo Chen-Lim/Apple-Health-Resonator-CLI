@@ -74,28 +74,15 @@ pub fn normalize_workout(raw: RawWorkout) -> Result<Workout> {
 
     let source_name = non_empty_trimmed(raw.source_name);
 
-    let duration_key = match (duration, duration_unit.as_deref()) {
-        (Some(mins), Some("min")) => {
-            let secs = (mins * 60.0).round();
-            if secs.is_finite() {
-                let canonical = if secs == 0.0 { 0.0 } else { secs };
-                format!("{canonical:.0}")
-            } else {
-                canonical_f64(mins)
-            }
-        }
-        (Some(val), _) => canonical_f64(val),
-        (None, _) => String::new(),
-    };
-
+    // Key workouts on their discrete identity fields rather than floating-point
+    // duration, because XML (minutes rounded to 3 decimals) and CSV (seconds)
+    // can land on opposite sides of any rounding boundary for the same workout.
     let dedupe_key = sha256_hex(
         &[
             workout_type.as_str(),
             source_name.as_deref().unwrap_or(""),
             start_date.as_str(),
             end_date.as_str(),
-            duration_key.as_str(),
-            duration_unit.as_deref().unwrap_or(""),
         ]
         .join(DEDUPE_SEP),
     );
@@ -465,6 +452,54 @@ mod tests {
         })
         .unwrap();
         assert_eq!(xml_workout.dedupe_key, csv_workout.dedupe_key);
+
+        // Half-second boundary: XML 3-decimal minutes (26.491 min = 1589.46s) vs
+        // CSV seconds (1589.51s) still produce the same dedupe_key.
+        let xml_boundary = normalize_workout(RawWorkout {
+            workout_type: Some("HKWorkoutActivityTypeSwimming".into()),
+            duration: Some("26.491".into()),
+            duration_unit: Some("min".into()),
+            source_name: Some("Apple Watch".into()),
+            start_date: Some("2026-04-02 05:36:25 +0000".into()),
+            end_date: Some("2026-04-02 06:02:54 +0000".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let csv_boundary = normalize_workout(RawWorkout {
+            workout_type: Some("HKWorkoutActivityTypeSwimming".into()),
+            duration: Some("1589.51".into()),
+            duration_unit: Some("sec".into()),
+            source_name: Some("Apple Watch".into()),
+            start_date: Some("2026-04-02 05:36:25 +0000".into()),
+            end_date: Some("2026-04-02 06:02:54 +0000".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(xml_boundary.dedupe_key, csv_boundary.dedupe_key);
+
+        // Distinct fractional timestamps in the same second keep distinct dedupe_keys.
+        let subsec_a = normalize_record(RawRecord {
+            record_type: Some("HKQuantityTypeIdentifierHeartRate".into()),
+            value: Some("92".into()),
+            unit: Some("count/min".into()),
+            source_name: Some("Apple Watch".into()),
+            start_date: Some("2026-03-25 08:42:57.100 +0000".into()),
+            end_date: Some("2026-03-25 08:42:57.100 +0000".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let subsec_b = normalize_record(RawRecord {
+            record_type: Some("HKQuantityTypeIdentifierHeartRate".into()),
+            value: Some("92".into()),
+            unit: Some("count/min".into()),
+            source_name: Some("Apple Watch".into()),
+            start_date: Some("2026-03-25 08:42:57.500 +0000".into()),
+            end_date: Some("2026-03-25 08:42:57.500 +0000".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_ne!(subsec_a.dedupe_key, subsec_b.dedupe_key);
+        assert_ne!(subsec_a.dedupe_key, xml_rec.dedupe_key);
     }
 
     #[test]

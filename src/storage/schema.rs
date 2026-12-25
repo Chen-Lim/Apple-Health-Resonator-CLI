@@ -6,20 +6,12 @@ use duckdb::Connection;
 const SCHEMA_VERSION: &str = "v1.1";
 
 const REQUIRED_TABLES: &[&str] = &["records", "workouts", "ingest_runs"];
-const ALL_SCHEMA_TABLES: &[&str] = &[
-    "records",
-    "workouts",
-    "ingest_runs",
-    "records_staging",
-    "workouts_staging",
-];
 
 pub fn init_schema(conn: &Connection) -> Result<()> {
-    // If any ahr table already exists, verify compatibility before executing
-    // DDL so opening a legacy v1.0 DB fails fast without partially mutating it.
-    if has_any_schema_table(conn)? {
-        ensure_schema_v1_1(conn)?;
-    }
+    // Check any already-existing ahr tables for v1.0 incompatibility before
+    // running DDL so legacy DBs fail fast without mutation, while an
+    // interrupted partial v1.1 initialization can still create missing tables.
+    ensure_existing_tables_compatible_v1_1(conn)?;
 
     conn.execute_batch(
         r#"
@@ -106,9 +98,10 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
 
 /// Validate that the connected DuckDB database conforms to schema `v1.1`.
 ///
-/// Rejects legacy `v1.0` databases (or databases with mismatched recorded
-/// `ingest_runs.schema_version`) with an actionable rebuild message before
-/// queries or `Appender` writes fail with obscure column-mismatch errors.
+/// Rejects uninitialized databases and legacy `v1.0` databases (or databases
+/// with mismatched recorded `ingest_runs.schema_version`) with an actionable
+/// rebuild message before queries or `Appender` writes fail with obscure
+/// column-mismatch errors.
 pub fn ensure_schema_v1_1(conn: &Connection) -> Result<()> {
     let tables = list_main_tables(conn)?;
     let missing_tables: Vec<&str> = REQUIRED_TABLES
@@ -123,41 +116,65 @@ pub fn ensure_schema_v1_1(conn: &Connection) -> Result<()> {
         );
     }
 
-    let workouts_cols = list_table_columns(conn, "workouts")?;
-    let ingest_runs_cols = list_table_columns(conn, "ingest_runs")?;
-    let workouts_staging_cols = if tables.contains("workouts_staging") {
-        Some(list_table_columns(conn, "workouts_staging")?)
+    ensure_existing_tables_compatible_v1_1_with_tables(conn, &tables)
+}
+
+fn ensure_existing_tables_compatible_v1_1(conn: &Connection) -> Result<()> {
+    let tables = list_main_tables(conn)?;
+    ensure_existing_tables_compatible_v1_1_with_tables(conn, &tables)
+}
+
+fn ensure_existing_tables_compatible_v1_1_with_tables(
+    conn: &Connection,
+    tables: &HashSet<String>,
+) -> Result<()> {
+    let ingest_runs_cols = if tables.contains("ingest_runs") {
+        Some(list_table_columns(conn, "ingest_runs")?)
     } else {
         None
     };
 
-    let has_v1_1_columns = workouts_cols.contains("total_distance_unit")
-        && workouts_cols.contains("total_energy_burned_unit")
-        && ingest_runs_cols.contains("bundle_fingerprint")
-        && workouts_staging_cols.as_ref().is_none_or(|cols| {
-            cols.contains("total_distance_unit") && cols.contains("total_energy_burned_unit")
-        });
+    let workouts_ok = if tables.contains("workouts") {
+        let cols = list_table_columns(conn, "workouts")?;
+        cols.contains("total_distance_unit") && cols.contains("total_energy_burned_unit")
+    } else {
+        true
+    };
+    let workouts_staging_ok = if tables.contains("workouts_staging") {
+        let cols = list_table_columns(conn, "workouts_staging")?;
+        cols.contains("total_distance_unit") && cols.contains("total_energy_burned_unit")
+    } else {
+        true
+    };
+    let ingest_runs_ok = ingest_runs_cols
+        .as_ref()
+        .is_none_or(|cols| cols.contains("bundle_fingerprint"));
 
-    if !has_v1_1_columns {
-        let detected = detect_recorded_schema_version(conn, &ingest_runs_cols)?
-            .unwrap_or_else(|| "v1.0".to_string());
+    if !(workouts_ok && workouts_staging_ok && ingest_runs_ok) {
+        let detected = match ingest_runs_cols.as_ref() {
+            Some(cols) => detect_recorded_schema_version(conn, cols)?,
+            None => None,
+        }
+        .unwrap_or_else(|| "v1.0".to_string());
         bail!(
             "incompatible database schema (found {detected}, expected {SCHEMA_VERSION}): please remove the database file and re-ingest"
         );
     }
 
-    if ingest_runs_cols.contains("schema_version") {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT schema_version FROM ingest_runs \
-             WHERE schema_version IS NOT NULL AND schema_version != ?1 \
-             ORDER BY schema_version LIMIT 1",
-        )?;
-        let mut rows = stmt.query([SCHEMA_VERSION])?;
-        if let Some(row) = rows.next()? {
-            let found: String = row.get(0)?;
-            bail!(
-                "incompatible database schema (found {found}, expected {SCHEMA_VERSION}): please remove the database file and re-ingest"
-            );
+    if let Some(cols) = ingest_runs_cols.as_ref() {
+        if cols.contains("schema_version") {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT schema_version FROM ingest_runs \
+                 WHERE schema_version IS NOT NULL AND schema_version != ?1 \
+                 ORDER BY schema_version LIMIT 1",
+            )?;
+            let mut rows = stmt.query([SCHEMA_VERSION])?;
+            if let Some(row) = rows.next()? {
+                let found: String = row.get(0)?;
+                bail!(
+                    "incompatible database schema (found {found}, expected {SCHEMA_VERSION}): please remove the database file and re-ingest"
+                );
+            }
         }
     }
 
@@ -166,11 +183,6 @@ pub fn ensure_schema_v1_1(conn: &Connection) -> Result<()> {
 
 pub fn schema_version() -> &'static str {
     SCHEMA_VERSION
-}
-
-fn has_any_schema_table(conn: &Connection) -> Result<bool> {
-    let tables = list_main_tables(conn)?;
-    Ok(ALL_SCHEMA_TABLES.iter().any(|t| tables.contains(*t)))
 }
 
 fn list_main_tables(conn: &Connection) -> Result<HashSet<String>> {
@@ -367,5 +379,65 @@ mod tests {
                 .contains("not initialized with ahr schema v1.1"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn init_schema_recovers_from_partial_initialization() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Simulate an interrupted first init that only created `records`.
+        conn.execute_batch(
+            "CREATE TABLE records (
+                record_type VARCHAR NOT NULL,
+                value_text VARCHAR,
+                value_num DOUBLE,
+                unit VARCHAR,
+                source_name VARCHAR,
+                source_version VARCHAR,
+                device VARCHAR,
+                creation_date VARCHAR,
+                start_date VARCHAR NOT NULL,
+                end_date VARCHAR NOT NULL,
+                dedupe_key VARCHAR PRIMARY KEY
+            );",
+        )
+        .unwrap();
+
+        // Read commands reject the partial DB and advise running ingest.
+        assert!(ensure_schema_v1_1(&conn).is_err());
+
+        // Re-running init_schema completes the missing v1.1 tables & indexes.
+        init_schema(&conn).unwrap();
+        ensure_schema_v1_1(&conn).unwrap();
+    }
+
+    #[test]
+    fn init_schema_rejects_partial_legacy_v1_0_database_without_mutating() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE workouts (
+                workout_type VARCHAR NOT NULL,
+                duration DOUBLE,
+                duration_unit VARCHAR,
+                total_distance DOUBLE,
+                total_energy_burned DOUBLE,
+                source_name VARCHAR,
+                creation_date VARCHAR,
+                start_date VARCHAR NOT NULL,
+                end_date VARCHAR NOT NULL,
+                dedupe_key VARCHAR PRIMARY KEY
+            );",
+        )
+        .unwrap();
+
+        let err = init_schema(&conn).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("incompatible database schema (found v1.0, expected v1.1)"),
+            "unexpected error: {err}"
+        );
+        // Must not have created other tables after rejecting legacy v1.0 workouts.
+        let tables = list_main_tables(&conn).unwrap();
+        assert!(!tables.contains("records"));
+        assert!(!tables.contains("ingest_runs"));
     }
 }
