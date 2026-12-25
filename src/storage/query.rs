@@ -276,9 +276,11 @@ fn format_time64(unit: TimeUnit, val: i64) -> String {
         TimeUnit::Nanosecond => u64::try_from(val).ok(),
     };
     if let Some(nanos) = total_nanos {
-        let secs = (nanos / 1_000_000_000) as u32;
+        let secs = u32::try_from(nanos / 1_000_000_000).ok();
         let subsec_nanos = (nanos % 1_000_000_000) as u32;
-        if let Some(time) = NaiveTime::from_num_seconds_from_midnight_opt(secs, subsec_nanos) {
+        if let Some(time) =
+            secs.and_then(|s| NaiveTime::from_num_seconds_from_midnight_opt(s, subsec_nanos))
+        {
             if subsec_nanos == 0 {
                 return time.format("%H:%M:%S").to_string();
             }
@@ -417,6 +419,10 @@ fn validate_select_sql(sql: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+}
+
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
@@ -459,10 +465,10 @@ fn strip_strings_and_comments(sql: &str) -> Result<String> {
     while i < bytes.len() {
         let b = bytes[i];
 
-        // Line comment: -- ... \n
+        // Line comment: -- ... (\n or \r, matching DuckDB/libpg_query)
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             out.push(b' ');
@@ -492,11 +498,7 @@ fn strip_strings_and_comments(sql: &str) -> Result<String> {
         }
 
         // Postgres/DuckDB escape string literal: E'...' or e'...'
-        if (b == b'E' || b == b'e')
-            && i + 1 < bytes.len()
-            && bytes[i + 1] == b'\''
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-        {
+        if (b == b'E' || b == b'e') && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
             i += 2;
             let mut closed = false;
             while i < bytes.len() {
@@ -522,6 +524,20 @@ fn strip_strings_and_comments(sql: &str) -> Result<String> {
                 bail!("unterminated string literal");
             }
             out.extend_from_slice(b"''");
+            continue;
+        }
+
+        // Unquoted identifier (including `$` in continuation characters, per
+        // PostgreSQL/DuckDB rules), consumed whole so `a$$` or `x$a$` is not
+        // mis-lexed as a dollar-quoted string and `CASE'a'` is not mis-lexed as
+        // an `E'...'` escape string.
+        if is_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_char(bytes[i]) {
+                i += 1;
+            }
+            out.extend_from_slice(&bytes[start..i]);
             continue;
         }
 
@@ -725,6 +741,12 @@ mod tests {
         assert!(validate_select_sql("SELECT $tag$unterminated").is_err());
         // Mismatched tags must fail as unterminated.
         assert!(validate_select_sql("SELECT $a$hello$b$").is_err());
+        // `$` in unquoted identifiers must not open a dollar-quoted string.
+        validate_select_sql("SELECT col$a$b FROM records").unwrap();
+        assert!(validate_select_sql("SELECT a$$; DELETE FROM records; -- $$").is_err());
+        assert!(validate_select_sql("SELECT x$a$; DELETE FROM records; -- $a$").is_err());
+        // After a numeric literal, `$$` starts a real dollar-quoted string in DuckDB.
+        assert!(validate_select_sql("SELECT 1$$ ' $$ ; DELETE FROM records -- '").is_err());
     }
 
     #[test]
@@ -740,6 +762,9 @@ mod tests {
     fn rejects_keywords_hidden_in_comments_safely() {
         // Comment-stripped SELECT with a forbidden keyword in a real position should still fail.
         assert!(validate_select_sql("/* comment */ DROP TABLE records").is_err());
+        // Bare CR ends a `--` line comment in DuckDB/libpg_query.
+        assert!(validate_select_sql("SELECT 1 -- comment\r; DELETE FROM records").is_err());
+        validate_select_sql("SELECT 1 -- comment\r\n").unwrap();
         // But a forbidden keyword purely inside a comment must not falsely trigger.
         validate_select_sql("SELECT 1 -- INSERT not real").unwrap();
         validate_select_sql("SELECT 1 /* DELETE comment */").unwrap();
@@ -860,6 +885,16 @@ mod tests {
             Value::from("1970-01-01T00:00:01.000000123Z")
         );
         assert_eq!(value_ref_to_json(ValueRef::Float(f32::NAN)), Value::Null);
+        // Out-of-range Time64 seconds must fall back instead of wrapping modulo 2^32.
+        let wrapping_nanos = (1_i64 << 32) * 1_000_000_000;
+        assert_eq!(
+            value_ref_to_json(ValueRef::Time64(TimeUnit::Nanosecond, wrapping_nanos)),
+            Value::from(format!("Time64(Nanosecond, {wrapping_nanos})"))
+        );
+        assert_eq!(
+            value_ref_to_json(ValueRef::Time64(TimeUnit::Nanosecond, i64::MAX)),
+            Value::from(format!("Time64(Nanosecond, {})", i64::MAX))
+        );
     }
 
     #[test]
