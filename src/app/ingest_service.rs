@@ -135,107 +135,149 @@ pub fn run_ingest(config: IngestConfig) -> Result<IngestReport> {
         Some(progress)
     };
 
-    let ingest_result = match input {
-        InputSource::Xml(reader) => run_ingest_reader(
-            reader,
-            &mut conn,
-            config.batch_size,
-            progress.as_ref(),
-            &config.db_path,
-            config.error_log_path.as_deref(),
-        )?,
-        InputSource::Zip {
-            mut archive,
-            entry_index,
-        } => {
-            let entry = archive
-                .by_index(entry_index)
-                .map_err(anyhow::Error::from)
-                .context("failed to open matched Apple Health export xml entry from zip")?;
-            let reader = BufReader::new(entry);
-            run_ingest_reader(
+    let tx_outcome = {
+        let mut tx = TxGuard::begin(&mut conn)?;
+        let ingest_result = match input {
+            InputSource::Xml(reader) => run_ingest_reader(
                 reader,
-                &mut conn,
+                tx.conn_mut(),
                 config.batch_size,
                 progress.as_ref(),
                 &config.db_path,
                 config.error_log_path.as_deref(),
-            )?
-        }
-        InputSource::CsvZip {
-            archive,
-            entry_indices,
-        } => run_ingest_csv_zip(
-            archive,
-            entry_indices,
-            &mut conn,
-            config.batch_size,
-            config.force,
-            progress.as_ref(),
-            &config.db_path,
-            config.error_log_path.as_deref(),
-        )?,
-        InputSource::CsvDir { csv_files } => run_ingest_csv_dir(
-            csv_files,
-            &mut conn,
-            config.batch_size,
-            config.force,
-            progress.as_ref(),
-            &config.db_path,
-            config.error_log_path.as_deref(),
-        )?,
-    };
+            )?,
+            InputSource::Zip {
+                mut archive,
+                entry_index,
+            } => {
+                let entry = archive
+                    .by_index(entry_index)
+                    .map_err(anyhow::Error::from)
+                    .context("failed to open matched Apple Health export xml entry from zip")?;
+                let reader = BufReader::new(entry);
+                run_ingest_reader(
+                    reader,
+                    tx.conn_mut(),
+                    config.batch_size,
+                    progress.as_ref(),
+                    &config.db_path,
+                    config.error_log_path.as_deref(),
+                )?
+            }
+            InputSource::CsvZip {
+                archive,
+                entry_indices,
+            } => run_ingest_csv_zip(
+                archive,
+                entry_indices,
+                tx.conn_mut(),
+                config.batch_size,
+                config.force,
+                progress.as_ref(),
+                &config.db_path,
+                config.error_log_path.as_deref(),
+            )?,
+            InputSource::CsvDir { csv_files } => run_ingest_csv_dir(
+                csv_files,
+                tx.conn_mut(),
+                config.batch_size,
+                config.force,
+                progress.as_ref(),
+                &config.db_path,
+                config.error_log_path.as_deref(),
+            )?,
+        };
 
-    let finished_at = now_utc_rfc3339();
-    let run = IngestRun {
-        started_at,
-        finished_at: Some(finished_at),
-        input_path: config.input_path.display().to_string(),
-        records_inserted: ingest_result.records_inserted,
-        workouts_inserted: ingest_result.workouts_inserted,
-        records_skipped: ingest_result.records_skipped,
-        errors_count: ingest_result.errors_count,
-        schema_version: schema_version().to_string(),
-        bundle_fingerprint,
+        let finished_at = now_utc_rfc3339();
+        let run = IngestRun {
+            started_at,
+            finished_at: Some(finished_at),
+            input_path: config.input_path.display().to_string(),
+            records_inserted: ingest_result.records_inserted,
+            workouts_inserted: ingest_result.workouts_inserted,
+            records_skipped: ingest_result.records_skipped,
+            errors_count: ingest_result.errors_count,
+            schema_version: schema_version().to_string(),
+            bundle_fingerprint,
+        };
+        tx.conn_mut().execute(
+            r#"
+            INSERT INTO ingest_runs (
+                started_at, finished_at, input_path, records_inserted,
+                workouts_inserted, records_skipped, errors_count, schema_version,
+                bundle_fingerprint
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "#,
+            params![
+                run.started_at,
+                run.finished_at,
+                run.input_path,
+                run.records_inserted,
+                run.workouts_inserted,
+                run.records_skipped,
+                run.errors_count,
+                run.schema_version,
+                run.bundle_fingerprint,
+            ],
+        )?;
+
+        tx.commit()?;
+        ingest_result
     };
-    conn.execute(
-        r#"
-        INSERT INTO ingest_runs (
-            started_at, finished_at, input_path, records_inserted,
-            workouts_inserted, records_skipped, errors_count, schema_version,
-            bundle_fingerprint
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-        "#,
-        params![
-            run.started_at,
-            run.finished_at,
-            run.input_path,
-            run.records_inserted,
-            run.workouts_inserted,
-            run.records_skipped,
-            run.errors_count,
-            run.schema_version,
-            run.bundle_fingerprint,
-        ],
-    )?;
 
     if let Some(progress) = progress {
-        progress.finish_with_message(format!("errors={}", ingest_result.errors_count));
+        progress.finish_with_message(format!("errors={}", tx_outcome.errors_count));
     }
 
     Ok(IngestReport {
-        records_inserted: ingest_result.records_inserted,
-        workouts_inserted: ingest_result.workouts_inserted,
-        records_skipped: ingest_result.records_skipped,
-        errors_count: ingest_result.errors_count,
-        error_log_path: ingest_result.error_log_path,
-        error_log_warning: ingest_result.error_log_warning,
-        error_log_suppressed: ingest_result.error_log_suppressed,
+        records_inserted: tx_outcome.records_inserted,
+        workouts_inserted: tx_outcome.workouts_inserted,
+        records_skipped: tx_outcome.records_skipped,
+        errors_count: tx_outcome.errors_count,
+        error_log_path: tx_outcome.error_log_path,
+        error_log_warning: tx_outcome.error_log_warning,
+        error_log_suppressed: tx_outcome.error_log_suppressed,
         elapsed_ms: timer.elapsed().as_millis(),
-        files_processed: ingest_result.files_processed,
-        rows_skipped_by_watermark: ingest_result.rows_skipped_by_watermark,
+        files_processed: tx_outcome.files_processed,
+        rows_skipped_by_watermark: tx_outcome.rows_skipped_by_watermark,
         archive_already_ingested: false,
     })
+}
+
+struct TxGuard<'a> {
+    conn: &'a mut duckdb::Connection,
+    committed: bool,
+}
+
+impl<'a> TxGuard<'a> {
+    fn begin(conn: &'a mut duckdb::Connection) -> Result<Self> {
+        conn.execute_batch("BEGIN TRANSACTION")
+            .context("failed to begin ingest transaction")?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn conn_mut(&mut self) -> &mut duckdb::Connection {
+        self.conn
+    }
+
+    fn commit(mut self) -> Result<()> {
+        self.conn
+            .execute_batch("COMMIT")
+            .context("failed to commit ingest transaction")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for TxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
 }
 
 fn run_ingest_reader<R: BufRead>(
@@ -951,5 +993,96 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM ingest_runs", [], |row| row.get(0))
             .unwrap();
         assert_eq!(runs_final, 3);
+    }
+
+    #[test]
+    fn csv_bundle_tolerates_empty_and_header_only_csv_files() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("empty_csv.db");
+        let csv_dir = dir.path().join("bundle");
+        std::fs::create_dir(&csv_dir).unwrap();
+
+        write_csv(
+            &csv_dir,
+            "HKQuantityTypeIdentifierHeartRate_2026-04-21_12-00-00_SimpleHealthExportCSV.csv",
+            "",
+        );
+        write_csv(
+            &csv_dir,
+            "HKQuantityTypeIdentifierActiveEnergyBurned_2026-04-21_12-00-00_SimpleHealthExportCSV.csv",
+            "sep=,\n",
+        );
+        write_csv(
+            &csv_dir,
+            "HKQuantityTypeIdentifierRestingHeartRate_2026-04-21_12-00-00_SimpleHealthExportCSV.csv",
+            "sep=,\ntype,sourceName,startDate,endDate,unit,value\n",
+        );
+        write_csv(
+            &csv_dir,
+            "HKQuantityTypeIdentifierStepCount_2026-04-21_12-00-00_SimpleHealthExportCSV.csv",
+            "sep=,\ntype,sourceName,startDate,endDate,unit,value\n\
+             HKQuantityTypeIdentifierStepCount,iPhone,2026-04-21 08:00:00 +0000,2026-04-21 08:01:00 +0000,count,250\n",
+        );
+
+        let report = run_ingest(ingest_config(csv_dir, db_path, false)).unwrap();
+        assert_eq!(report.files_processed, 4);
+        assert_eq!(report.records_inserted, 1);
+        assert_eq!(report.errors_count, 0);
+    }
+
+    #[test]
+    fn mid_ingest_failure_rolls_back_flushed_batches_and_preserves_watermarks() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("tx_rollback.db");
+
+        // 1. Seed DB with 1 record on 2026-04-01.
+        let seed_xml = dir.path().join("seed.xml");
+        std::fs::write(
+            &seed_xml,
+            r#"<HealthData>
+              <Record type="HKQuantityTypeIdentifierStepCount" sourceName="iPhone" value="100" unit="count"
+                      startDate="2026-04-01 07:59:00 +0000" endDate="2026-04-01 08:00:00 +0000"/>
+            </HealthData>"#,
+        )
+        .unwrap();
+        let seed = run_ingest(ingest_config(seed_xml, db_path.clone(), false)).unwrap();
+        assert_eq!(seed.records_inserted, 1);
+
+        // 2. Ingest an XML with batch_size=1 so the first record flushes through
+        //    Appender + INSERT INTO records, then fails mid-stream on malformed XML.
+        let broken_xml = dir.path().join("broken.xml");
+        std::fs::write(
+            &broken_xml,
+            r#"<HealthData>
+              <Record type="HKQuantityTypeIdentifierStepCount" sourceName="iPhone" value="500" unit="count"
+                      startDate="2026-04-25 07:59:00 +0000" endDate="2026-04-25 08:00:00 +0000"/>
+              <Record type="HKQuantityTypeIdentifierStepCount" sourceName="iPhone" value="600"
+                      unclosed_attr="oops
+            "#,
+        )
+        .unwrap();
+        let mut cfg = ingest_config(broken_xml, db_path.clone(), false);
+        cfg.batch_size = 1;
+        assert!(run_ingest(cfg).is_err());
+
+        // 3. Verify complete rollback: still only 1 record, 0 staging rows, 1 ingest_run,
+        //    and watermark did NOT advance to 2026-04-25.
+        let conn = open_db_rw(&db_path).unwrap();
+        let record_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM records", [], |row| row.get(0))
+            .unwrap();
+        let staging_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM records_staging", [], |row| row.get(0))
+            .unwrap();
+        let run_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ingest_runs", [], |row| row.get(0))
+            .unwrap();
+        let max_end: String = conn
+            .query_row("SELECT MAX(end_date) FROM records", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(record_count, 1);
+        assert_eq!(staging_count, 0);
+        assert_eq!(run_count, 1);
+        assert_eq!(max_end, "2026-04-01T08:00:00Z");
     }
 }
