@@ -53,9 +53,15 @@ pub fn normalize_workout(raw: RawWorkout) -> Result<Workout> {
     let total_distance = raw
         .total_distance
         .and_then(|value| value.parse::<f64>().ok());
+    let total_distance_unit = raw
+        .total_distance_unit
+        .filter(|value| !value.trim().is_empty());
     let total_energy_burned = raw
         .total_energy_burned
         .and_then(|value| value.parse::<f64>().ok());
+    let total_energy_burned_unit = raw
+        .total_energy_burned_unit
+        .filter(|value| !value.trim().is_empty());
     let source_name = raw.source_name.filter(|value| !value.trim().is_empty());
 
     let dedupe_key = sha256_hex(&format!(
@@ -73,7 +79,9 @@ pub fn normalize_workout(raw: RawWorkout) -> Result<Workout> {
         duration,
         duration_unit,
         total_distance,
+        total_distance_unit,
         total_energy_burned,
+        total_energy_burned_unit,
         source_name,
         creation_date,
         start_date,

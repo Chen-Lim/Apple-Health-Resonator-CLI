@@ -178,13 +178,15 @@ pub fn run_ingest(config: IngestConfig) -> Result<IngestReport> {
         records_skipped: ingest_result.records_skipped,
         errors_count: ingest_result.errors_count,
         schema_version: schema_version().to_string(),
+        bundle_fingerprint: None,
     };
     conn.execute(
         r#"
         INSERT INTO ingest_runs (
             started_at, finished_at, input_path, records_inserted,
-            workouts_inserted, records_skipped, errors_count, schema_version
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            workouts_inserted, records_skipped, errors_count, schema_version,
+            bundle_fingerprint
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         "#,
         params![
             run.started_at,
@@ -195,6 +197,7 @@ pub fn run_ingest(config: IngestConfig) -> Result<IngestReport> {
             run.records_skipped,
             run.errors_count,
             run.schema_version,
+            run.bundle_fingerprint,
         ],
     )?;
 

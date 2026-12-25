@@ -8,4 +8,5 @@ pub struct IngestRun {
     pub records_skipped: i64,
     pub errors_count: i64,
     pub schema_version: String,
+    pub bundle_fingerprint: Option<String>,
 }
