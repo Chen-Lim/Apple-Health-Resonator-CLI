@@ -502,15 +502,11 @@ fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
 
-fn is_bin_digit(b: &u8) -> bool {
-    *b == b'0' || *b == b'1'
-}
-
-fn consume_digits(bytes: &[u8], i: &mut usize, is_digit: fn(&u8) -> bool) {
+fn consume_digits(bytes: &[u8], i: &mut usize) {
     while *i < bytes.len() {
-        if is_digit(&bytes[*i]) {
+        if bytes[*i].is_ascii_digit() {
             *i += 1;
-        } else if bytes[*i] == b'_' && bytes.get(*i + 1).is_some_and(is_digit) {
+        } else if bytes[*i] == b'_' && bytes.get(*i + 1).is_some_and(u8::is_ascii_digit) {
             *i += 2;
         } else {
             break;
@@ -518,42 +514,25 @@ fn consume_digits(bytes: &[u8], i: &mut usize, is_digit: fn(&u8) -> bool) {
     }
 }
 
-/// Consume a DuckDB/PostgreSQL numeric literal (decimal, float with exponent,
-/// underscore-separated digits, `0x...` hex, or `0b...` binary) starting at
-/// `start`, where `bytes[start]` is an ASCII digit or `.` followed by a digit.
+/// Consume a DuckDB (`libpg_query`) numeric literal — base-10 integer/decimal
+/// with optional `_` separators and `[eE][+-]?` exponent — starting at `start`,
+/// where `bytes[start]` is an ASCII digit or `.` followed by a digit.
+///
+/// DuckDB does not support bare `0x...` or `0b...` numeric literals (`0x1a`
+/// lexes as `0` followed by identifier `x1a`), so only base-10 forms are
+/// consumed here.
 fn scan_numeric_literal(bytes: &[u8], start: usize) -> usize {
     let mut i = start;
 
-    if bytes[i] == b'0' && i + 1 < bytes.len() {
-        let prefix = bytes[i + 1];
-        if (prefix == b'x' || prefix == b'X')
-            && (bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
-                || (bytes.get(i + 2) == Some(&b'_')
-                    && bytes.get(i + 3).is_some_and(u8::is_ascii_hexdigit)))
-        {
-            i += 2;
-            consume_digits(bytes, &mut i, u8::is_ascii_hexdigit);
-            return i;
-        }
-        if (prefix == b'b' || prefix == b'B')
-            && (bytes.get(i + 2).is_some_and(is_bin_digit)
-                || (bytes.get(i + 2) == Some(&b'_') && bytes.get(i + 3).is_some_and(is_bin_digit)))
-        {
-            i += 2;
-            consume_digits(bytes, &mut i, is_bin_digit);
-            return i;
-        }
-    }
-
     if bytes[i].is_ascii_digit() {
-        consume_digits(bytes, &mut i, u8::is_ascii_digit);
+        consume_digits(bytes, &mut i);
     }
 
     // Optional fractional part (avoid consuming `..` range operator).
     if i < bytes.len() && bytes[i] == b'.' && bytes.get(i + 1) != Some(&b'.') {
         i += 1;
         if i < bytes.len() && bytes[i].is_ascii_digit() {
-            consume_digits(bytes, &mut i, u8::is_ascii_digit);
+            consume_digits(bytes, &mut i);
         }
     }
 
@@ -565,7 +544,7 @@ fn scan_numeric_literal(bytes: &[u8], start: usize) -> usize {
         }
         if exp_idx < bytes.len() && bytes[exp_idx].is_ascii_digit() {
             i = exp_idx;
-            consume_digits(bytes, &mut i, u8::is_ascii_digit);
+            consume_digits(bytes, &mut i);
         }
     }
 
@@ -672,9 +651,9 @@ fn strip_strings_and_comments(sql: &str) -> Result<String> {
             continue;
         }
 
-        // Numeric literal, consumed whole so exponent (`1e2`), underscore
-        // (`1_000`), hex (`0x1a`), or binary (`0b10`) suffixes are not mis-lexed
-        // as identifiers that swallow a following `$` dollar-quote delimiter.
+        // Numeric literal, consumed whole so exponent (`1e2`) or underscore
+        // (`1_000`) suffixes are not mis-lexed as identifiers that swallow a
+        // following `$` dollar-quote delimiter.
         if b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
             let end = scan_numeric_literal(bytes, i);
             out.extend_from_slice(&bytes[i..end]);
@@ -900,19 +879,27 @@ mod tests {
         validate_select_sql("SELECT col$a$b FROM records").unwrap();
         assert!(validate_select_sql("SELECT a$$; DELETE FROM records; -- $$").is_err());
         assert!(validate_select_sql("SELECT x$a$; DELETE FROM records; -- $a$").is_err());
-        // After a numeric literal (including exponent/underscore/hex/binary
-        // forms), `$$` starts a real dollar-quoted string in DuckDB.
+        // After a base-10 numeric literal (including exponent/underscore forms),
+        // `$$` starts a real dollar-quoted string in DuckDB.
         assert!(validate_select_sql("SELECT 1$$ ' $$ ; DELETE FROM records -- '").is_err());
         assert!(validate_select_sql("SELECT 1e2$$ ' $$ ; DELETE FROM records -- '").is_err());
         assert!(validate_select_sql("SELECT 1.5e+2$$ ' $$ ; DELETE FROM records -- '").is_err());
         assert!(validate_select_sql("SELECT .5e-2$$ ' $$ ; DELETE FROM records -- '").is_err());
         assert!(validate_select_sql("SELECT 1_000$$ ' $$ ; DELETE FROM records -- '").is_err());
-        assert!(validate_select_sql("SELECT 0x1a$$ ' $$ ; DELETE FROM records -- '").is_err());
-        assert!(validate_select_sql("SELECT 0b10_1$$ ' $$ ; DELETE FROM records -- '").is_err());
-        // Trailing invalid numeric suffix (`1_`, `1e`) starts an identifier `_$$` / `e$$`.
+        // DuckDB has no bare 0x/0b numeric literals (`0x1$$` lexes as `0` + identifier `x1$$`),
+        // and trailing invalid numeric suffixes (`1_`, `1e`) also start identifiers.
+        assert!(validate_select_sql("SELECT 0x1$$; DELETE FROM records; -- $$").is_err());
+        assert!(validate_select_sql("SELECT 0b1$$; DELETE FROM records; -- $$").is_err());
         assert!(validate_select_sql("SELECT 1_$$; DELETE FROM records; -- $$").is_err());
         assert!(validate_select_sql("SELECT 1e$$; DELETE FROM records; -- $$").is_err());
         assert!(validate_select_sql(r#"SELECT 1E'\''; DELETE FROM records"#).is_err());
+
+        // Confirm directly against DuckDB that `0x1a` / `0b10` lex as `0` + identifier alias.
+        let conn = Connection::open_in_memory().unwrap();
+        let rows = run_select_query(&conn, "SELECT 0x1a, 0b10", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("x1a"), Some(&Value::from(0)));
+        assert_eq!(rows[0].get("b10"), Some(&Value::from(0)));
     }
 
     #[test]
