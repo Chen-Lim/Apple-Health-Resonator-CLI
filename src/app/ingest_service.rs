@@ -63,7 +63,6 @@ struct IngestReadReport {
 #[derive(Debug, Serialize)]
 struct IngestErrorLogEntry {
     ts: String,
-    ingest_run_id: Option<i64>,
     entity_kind: &'static str,
     field_hint: IngestErrorFieldHint,
     error: String,
@@ -77,6 +76,7 @@ struct IngestErrorFieldHint {
 }
 
 enum ErrorLogState {
+    Pending(PathBuf),
     Active(BufWriter<File>),
     Disabled,
     Suppressed,
@@ -142,6 +142,7 @@ pub fn run_ingest(config: IngestConfig) -> Result<IngestReport> {
                 reader,
                 tx.conn_mut(),
                 config.batch_size,
+                config.quiet,
                 progress.as_ref(),
                 &config.db_path,
                 config.error_log_path.as_deref(),
@@ -159,6 +160,7 @@ pub fn run_ingest(config: IngestConfig) -> Result<IngestReport> {
                     reader,
                     tx.conn_mut(),
                     config.batch_size,
+                    config.quiet,
                     progress.as_ref(),
                     &config.db_path,
                     config.error_log_path.as_deref(),
@@ -173,6 +175,7 @@ pub fn run_ingest(config: IngestConfig) -> Result<IngestReport> {
                 tx.conn_mut(),
                 config.batch_size,
                 config.force,
+                config.quiet,
                 progress.as_ref(),
                 &config.db_path,
                 config.error_log_path.as_deref(),
@@ -182,6 +185,7 @@ pub fn run_ingest(config: IngestConfig) -> Result<IngestReport> {
                 tx.conn_mut(),
                 config.batch_size,
                 config.force,
+                config.quiet,
                 progress.as_ref(),
                 &config.db_path,
                 config.error_log_path.as_deref(),
@@ -280,10 +284,12 @@ impl Drop for TxGuard<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_ingest_reader<R: BufRead>(
     reader: R,
     conn: &mut duckdb::Connection,
     batch_size: usize,
+    quiet: bool,
     progress: Option<&ProgressBar>,
     db_path: &Path,
     error_log_path: Option<&Path>,
@@ -302,7 +308,9 @@ fn run_ingest_reader<R: BufRead>(
                 Ok(ParsedEntity::Workout(_)) => unreachable!(),
                 Err(error) => {
                     errors_count += 1;
-                    tracing::warn!(%error, "record skipped during ingest");
+                    if !quiet {
+                        tracing::warn!(%error, "record skipped during ingest");
+                    }
                     error_logger.log_record_error(&raw, &error.to_string());
                 }
             },
@@ -311,7 +319,9 @@ fn run_ingest_reader<R: BufRead>(
                 Ok(ParsedEntity::Record(_)) => unreachable!(),
                 Err(error) => {
                     errors_count += 1;
-                    tracing::warn!(%error, "workout skipped during ingest");
+                    if !quiet {
+                        tracing::warn!(%error, "workout skipped during ingest");
+                    }
                     error_logger.log_workout_error(&raw, &error.to_string());
                 }
             },
@@ -520,6 +530,7 @@ fn run_ingest_csv_zip(
     conn: &mut duckdb::Connection,
     batch_size: usize,
     force: bool,
+    quiet: bool,
     progress: Option<&ProgressBar>,
     db_path: &Path,
     error_log_path: Option<&Path>,
@@ -555,6 +566,7 @@ fn run_ingest_csv_zip(
             &mut writer,
             &watermarks,
             &mut error_logger,
+            quiet,
             progress,
             &mut processed,
             &mut errors_count,
@@ -585,6 +597,7 @@ fn run_ingest_csv_dir(
     conn: &mut duckdb::Connection,
     batch_size: usize,
     force: bool,
+    quiet: bool,
     progress: Option<&ProgressBar>,
     db_path: &Path,
     error_log_path: Option<&Path>,
@@ -619,6 +632,7 @@ fn run_ingest_csv_dir(
             &mut writer,
             &watermarks,
             &mut error_logger,
+            quiet,
             progress,
             &mut processed,
             &mut errors_count,
@@ -649,6 +663,7 @@ fn process_csv_stream<R: BufRead>(
     writer: &mut BatchWriter<'_>,
     watermarks: &WatermarkSnapshot,
     error_logger: &mut IngestErrorLogger,
+    quiet: bool,
     progress: Option<&ProgressBar>,
     processed: &mut u64,
     errors_count: &mut i64,
@@ -669,7 +684,9 @@ fn process_csv_stream<R: BufRead>(
                 Ok(ParsedEntity::Workout(_)) => unreachable!(),
                 Err(error) => {
                     *errors_count += 1;
-                    tracing::warn!(%error, "record skipped during ingest");
+                    if !quiet {
+                        tracing::warn!(%error, "record skipped during ingest");
+                    }
                     error_logger.log_record_error(&raw, &error.to_string());
                 }
             },
@@ -684,7 +701,9 @@ fn process_csv_stream<R: BufRead>(
                 Ok(ParsedEntity::Record(_)) => unreachable!(),
                 Err(error) => {
                     *errors_count += 1;
-                    tracing::warn!(%error, "workout skipped during ingest");
+                    if !quiet {
+                        tracing::warn!(%error, "workout skipped during ingest");
+                    }
                     error_logger.log_workout_error(&raw, &error.to_string());
                 }
             },
@@ -711,29 +730,17 @@ impl IngestErrorLogger {
         }
 
         let path = resolve_error_log_path(db_path, requested_path);
-        match open_error_log_file(&path) {
-            Ok(file) => Self {
-                state: ErrorLogState::Active(BufWriter::new(file)),
-                path: Some(path),
-                warning: None,
-                suppressed: false,
-            },
-            Err(error) => Self {
-                state: ErrorLogState::Disabled,
-                path: None,
-                warning: Some(format!(
-                    "failed to initialize ingest error log at {}: {error}",
-                    path.display()
-                )),
-                suppressed: false,
-            },
+        Self {
+            state: ErrorLogState::Pending(path),
+            path: None,
+            warning: None,
+            suppressed: false,
         }
     }
 
     fn log_record_error(&mut self, raw: &RawRecord, error: &str) {
         let entry = IngestErrorLogEntry {
             ts: now_utc_rfc3339(),
-            ingest_run_id: None,
             entity_kind: "record",
             field_hint: IngestErrorFieldHint {
                 record_type: raw.record_type.clone(),
@@ -748,7 +755,6 @@ impl IngestErrorLogger {
     fn log_workout_error(&mut self, raw: &RawWorkout, error: &str) {
         let entry = IngestErrorLogEntry {
             ts: now_utc_rfc3339(),
-            ingest_run_id: None,
             entity_kind: "workout",
             field_hint: IngestErrorFieldHint {
                 record_type: raw.workout_type.clone(),
@@ -761,6 +767,28 @@ impl IngestErrorLogger {
     }
 
     fn write_entry(&mut self, entry: IngestErrorLogEntry) {
+        if matches!(self.state, ErrorLogState::Pending(_)) {
+            if let ErrorLogState::Pending(path) =
+                std::mem::replace(&mut self.state, ErrorLogState::Disabled)
+            {
+                match open_error_log_file(&path) {
+                    Ok(file) => {
+                        self.path = Some(path);
+                        self.state = ErrorLogState::Active(BufWriter::new(file));
+                    }
+                    Err(error) => {
+                        self.warning = Some(format!(
+                            "failed to initialize ingest error log at {}: {error}",
+                            path.display()
+                        ));
+                        self.path = None;
+                        self.state = ErrorLogState::Disabled;
+                        return;
+                    }
+                }
+            }
+        }
+
         if let ErrorLogState::Active(writer) = &mut self.state {
             let result = serde_json::to_writer(&mut *writer, &entry)
                 .map_err(anyhow::Error::from)
@@ -1132,5 +1160,65 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM ingest_runs", [], |row| row.get(0))
             .unwrap();
         assert_eq!(run_count, 2);
+    }
+
+    #[test]
+    fn error_log_is_lazily_created_only_on_invalid_rows_without_ingest_run_id() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("lazy_err.db");
+        let default_log = dir.path().join("lazy_err.ingest-errors.jsonl");
+
+        // 1. Clean 0-error ingest must NOT create a 0-byte .ingest-errors.jsonl file.
+        let clean_xml = dir.path().join("clean.xml");
+        std::fs::write(
+            &clean_xml,
+            r#"<HealthData>
+              <Record type="HKQuantityTypeIdentifierStepCount" sourceName="iPhone" value="10" unit="count"
+                      startDate="2026-04-21 08:00:00 +0000" endDate="2026-04-21 08:01:00 +0000"/>
+            </HealthData>"#,
+        )
+        .unwrap();
+        let clean_report = run_ingest(ingest_config(clean_xml, db_path.clone(), false)).unwrap();
+        assert_eq!(clean_report.errors_count, 0);
+        assert!(clean_report.error_log_path.is_none());
+        assert!(
+            !default_log.exists(),
+            "0-error ingest must not create an empty error log file"
+        );
+
+        // 2. Ingest with 2 invalid rows lazily creates the JSONL file and writes BOTH entries
+        //    without the removed `ingest_run_id` field.
+        let bad_xml = dir.path().join("bad.xml");
+        std::fs::write(
+            &bad_xml,
+            r#"<HealthData>
+              <Record type="HKQuantityTypeIdentifierStepCount" sourceName="iPhone" value="10"
+                      startDate="not-a-date" endDate="2026-04-21 08:01:00 +0000"/>
+              <Workout workoutActivityType="HKWorkoutActivityTypeRunning" sourceName="Watch"
+                       startDate="2026-04-21 09:00:00 +0000"/>
+              <Record type="HKQuantityTypeIdentifierStepCount" sourceName="iPhone" value="20" unit="count"
+                      startDate="2026-04-21 08:05:00 +0000" endDate="2026-04-21 08:06:00 +0000"/>
+            </HealthData>"#,
+        )
+        .unwrap();
+        let bad_report = run_ingest(ingest_config(bad_xml, db_path, false)).unwrap();
+        assert_eq!(bad_report.records_inserted, 1);
+        assert_eq!(bad_report.errors_count, 2);
+        assert_eq!(
+            bad_report.error_log_path.as_deref(),
+            Some(default_log.to_string_lossy().as_ref())
+        );
+        assert!(default_log.exists());
+
+        let contents = std::fs::read_to_string(&default_log).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2, "both error rows must be written to JSONL");
+
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(first["entity_kind"], "record");
+        assert_eq!(second["entity_kind"], "workout");
+        assert!(first.get("ingest_run_id").is_none());
+        assert!(second.get("ingest_run_id").is_none());
     }
 }
