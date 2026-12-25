@@ -1,4 +1,4 @@
-[![CI](https://github.com/Chen-Lim/Apple-Health-Resonator-CLI/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Chen-Lim/Apple-Health-Resonator-CLI/actions/workflows/ci.yml?query=branch%3Amaster)
+[![CI](https://github.com/Chen-Lim/Apple-Health-Resonator-CLI/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Chen-Lim/Apple-Health-Resonator-CLI/actions/workflows/ci.yml?query=branch%3Amain)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Rust Version](https://img.shields.io/badge/rust-2021-blue.svg)](https://www.rust-lang.org/)
 
@@ -12,8 +12,8 @@ If you are AI Agent, this is for you [AI Agent Guide](./AGENTS.md)
 
 **Apple Health Resonator (`ahr`)** 是一个本地优先的命令行工具，用于将 Apple Health 数据导入 **DuckDB**，并通过受控的只读接口进行检查、统计和查询。它接受两类输入：
 
-- Apple Health 官方导出的 `export.xml` / `export.zip`
-- iOS app **SimpleHealthExportCSV** 导出的 zip 包及其解压目录（v1.0.0 起，自动识别并做增量导入）
+- Apple Health 官方导出的 `export.xml` / `export.zip`（含 iOS 16+ `<WorkoutStatistics>` 与中文 `导出.xml`）
+- iOS app **SimpleHealthExportCSV** 导出的 zip 包及其解压目录（自动识别并做事务化增量导入）
 
 适合两类场景：
 
@@ -23,12 +23,12 @@ If you are AI Agent, this is for you [AI Agent Guide](./AGENTS.md)
 ### 核心特性
 
 - **本地处理**：不依赖云端服务，数据始终保留在本机。
-- **高性能导入**：支持流式解析大型 `export.xml`，也可直接读取 `export.zip`。
-- **稳定 Schema**：导入后生成可预测的 DuckDB 结构，便于后续分析和自动化。
-- **去重与时间标准化**：统一时间格式并避免重复导入。
-- **增量导入**：兼容 iOS app `SimpleHealthExportCSV` 导出的 zip / 解压目录，按 `record_type` 做高水位跳过，详见 [`docs/incremental-ingest.md`](./docs/incremental-ingest.md)。
-- **面向 Agent 的输出**：`inspect` 提供格式化 JSON，`stats` 和 `query` 提供紧凑 JSON。
-- **只读查询防护**：`query` 仅允许单条只读 SQL，阻止 `DROP`、`UPDATE`、`DELETE`、`ATTACH` 等语句。
+- **流式导入与事务保护**：流式解析大型 `export.xml`、`export.zip` 与 `SimpleHealthExportCSV` zip，单次导入封装在 DuckDB 事务内，失败自动回滚。
+- **稳定 Schema (`v1.1`)**：生成可预测的 DuckDB 结构，保留 workout 距离/能量单位并统一标准化为 `min`/`km`/`kcal`。
+- **跨源去重与时间标准化**：XML 与 CSV 共享一致的 `dedupe_key`、类别枚举值与 UTC RFC3339 时间格式。
+- **三层增量导入**：兼容 `SimpleHealthExportCSV` zip / 解压目录，依次通过 SHA-256 `bundle_fingerprint`、按 `(type, source_name)` 的 7 天回看水位线与 `dedupe_key` 主键去重，详见 [`docs/incremental-ingest.md`](./docs/incremental-ingest.md)。
+- **面向 Agent 的输出**：`inspect` 提供格式化 JSON，`stats` 和 `query` 提供紧凑 JSON；`query` 保留 `SELECT` 列顺序并正确序列化衍生 DuckDB 类型，日志输出到 `stderr` 以保持 `stdout` 纯净。
+- **多层只读查询防护**：在 DuckDB 引擎层强制只读并禁用外部文件/扩展访问，结合词法级 SQL 校验阻止写入、多语句及 `ATTACH`/`PRAGMA`/`read_text` 等越权访问。
 
 ### 安装
 
@@ -86,16 +86,18 @@ ahr stats   --db <DB>
 ahr query   --db <DB> --sql "<SQL>" [--limit <N>]
 ```
 
-- `<PATH>` 接受：`*.xml`、`*.zip`（官方导出或 SimpleHealthExportCSV bundle）、或解压后的 SimpleHealthExportCSV 目录。
-- `--force`：对 SimpleHealthExportCSV bundle 关闭"同名包已导入"检查（仍然走 watermark + dedupe_key 兜底）。
-- 默认数据库路径为 `./health_data.db`，默认 batch size `10000`，`query` 默认 `--limit 1000`。
-- 增量导入的细节见 [`docs/incremental-ingest.md`](./docs/incremental-ingest.md)。
+- `<PATH>` 接受：`*.xml`、`*.zip`（官方导出或 SimpleHealthExportCSV bundle，后缀大小写不敏感）、或解压后的 SimpleHealthExportCSV 目录。
+- `--force`：对 SimpleHealthExportCSV 输入同时跳过 `bundle_fingerprint` 重复包检测与 7 天水位线过滤（仍由 `dedupe_key` 主键防止重复写入）。
+- 默认数据库路径为 `./health_data.db`，默认 batch size `10000`，`query` 默认 `--limit 1000`；错误日志仅在实际出现解析错误时惰性创建。
+- 增量导入与 `v1.0` → `v1.1` 重建说明见 [`docs/incremental-ingest.md`](./docs/incremental-ingest.md)。
 
-### 数据模型
+### 数据模型 (`v1.1`)
 
 - `records`：一般健康记录，例如步数、心率、睡眠等。
-- `workouts`：顶层 workout 会话数据。
-- `ingest_runs`：每次导入的元数据与计数信息。
+- `workouts`：顶层 workout 会话数据（含 `total_distance_unit`、`total_energy_burned_unit`）。
+- `ingest_runs`：每次导入的元数据、计数信息与 `bundle_fingerprint`。
+
+> 注意：Schema `v1.1` 不兼容旧版 `v1.0` 数据库；如打开旧库将提示删除旧 `.db` 文件后重新 `ahr ingest`。
 
 更完整的 Agent 使用约束、输出格式和 schema 说明见 [AGENTS.md](./AGENTS.md)。
 
@@ -105,8 +107,8 @@ ahr query   --db <DB> --sql "<SQL>" [--limit <N>]
 
 **Apple Health Resonator (`ahr`)** is a local-first CLI for importing Apple Health data into DuckDB and querying it through a controlled, read-only interface. It accepts two kinds of input:
 
-- Apple Health's official `export.xml` / `export.zip`
-- The zip bundles (and unpacked directories) produced by the iOS app **SimpleHealthExportCSV** — auto-detected and ingested incrementally since v1.0.0
+- Apple Health's official `export.xml` / `export.zip` (including iOS 16+ `<WorkoutStatistics>` and Chinese `导出.xml`)
+- The zip bundles (and unpacked directories) produced by the iOS app **SimpleHealthExportCSV** — auto-detected and ingested incrementally inside transactions
 
 It is suitable for:
 
@@ -116,12 +118,12 @@ It is suitable for:
 ### Features
 
 - **Local-first**: no cloud sync; data stays on the machine.
-- **Fast ingestion**: stream-parses large `export.xml` files and can read `export.zip` directly.
-- **Stable schema**: writes to a predictable DuckDB structure for analysis and automation.
-- **Deduplication and normalized timestamps**: avoids duplicate imports and standardizes time values.
-- **Incremental ingest**: also reads SimpleHealthExportCSV bundles (zip or unpacked directory) and skips already-imported rows by `record_type` watermark — see [`docs/incremental-ingest.md`](./docs/incremental-ingest.md).
-- **Agent-oriented output**: `inspect` returns pretty JSON; `stats` and `query` return compact JSON.
-- **Read-only SQL enforcement**: blocks mutating or unsafe statements such as `DROP`, `UPDATE`, `DELETE`, and `ATTACH`.
+- **Streaming ingestion & transactions**: stream-parses large `export.xml`, `export.zip`, and `SimpleHealthExportCSV` zip bundles inside an explicit DuckDB transaction with automatic rollback on failure.
+- **Stable schema (`v1.1`)**: writes to a predictable DuckDB structure with workout distance/energy unit columns normalized to `min`/`km`/`kcal`.
+- **Cross-source deduplication & normalization**: consistent `dedupe_key`, aligned `HKCategoryValue*` enums, and UTC RFC3339 timestamps across XML and CSV.
+- **Three-layer incremental ingest**: reads SimpleHealthExportCSV bundles (zip or unpacked directory) with SHA-256 `bundle_fingerprint`, per-`(type, source_name)` 7-day lookback watermarks, and `dedupe_key` primary keys — see [`docs/incremental-ingest.md`](./docs/incremental-ingest.md).
+- **Agent-oriented output**: `inspect` returns pretty JSON; `stats` and `query` return compact JSON; `query` preserves `SELECT` column order and accurately serializes derived DuckDB types, while tracing logs go to `stderr` so `stdout` stays clean.
+- **Defense-in-depth read-only sandbox**: opens read commands in DuckDB `READ_ONLY` mode with external access and extension autoloading disabled, paired with a hardened SQL lexer blocking writes, multi-statement input, `ATTACH`, `PRAGMA`, and `read_text`.
 
 ### Installation
 
@@ -152,7 +154,7 @@ cargo build --release
 ahr ingest /path/to/export.zip --db ./health_data.db --log ./health_data.ingest-errors.jsonl
 ```
 
-2. Daily incremental: feed SimpleHealthExportCSV bundles into the same DB — re-running the same command is safe; already-imported rows are skipped automatically:
+2. Daily incremental: feed SimpleHealthExportCSV bundles into the same DB — re-running the same command is safe; already-imported bundles and rows are skipped automatically:
 
 ```bash
 ahr ingest ./HealthAll_2026-04-26_xx-xx_SimpleHealthExportCSV.zip --db ./health_data.db
@@ -179,16 +181,18 @@ ahr stats   --db <DB>
 ahr query   --db <DB> --sql "<SQL>" [--limit <N>]
 ```
 
-- `<PATH>` accepts: `*.xml`, `*.zip` (Apple Health official **or** SimpleHealthExportCSV bundle), or an unpacked SimpleHealthExportCSV directory.
-- `--force`: disables the "this bundle was already imported" guard for SimpleHealthExportCSV input (watermark + `dedupe_key` still apply).
-- Defaults: DB path `./health_data.db`, batch size `10000`, `query --limit 1000`.
-- See [`docs/incremental-ingest.md`](./docs/incremental-ingest.md) for the incremental ingest design.
+- `<PATH>` accepts: `*.xml`, `*.zip` (Apple Health official **or** SimpleHealthExportCSV bundle, case-insensitive extensions), or an unpacked SimpleHealthExportCSV directory.
+- `--force`: for SimpleHealthExportCSV input, bypasses **both** the SHA-256 `bundle_fingerprint` guard and the 7-day watermark layer (`dedupe_key` still prevents duplicate rows).
+- Defaults: DB path `./health_data.db`, batch size `10000`, `query --limit 1000`. Error logs are created lazily only when invalid rows occur.
+- See [`docs/incremental-ingest.md`](./docs/incremental-ingest.md) for the incremental ingest design and `v1.0` -> `v1.1` rebuild notes.
 
-### Data Model
+### Data Model (`v1.1`)
 
 - `records`: general health records such as steps, heart rate, and sleep metrics.
-- `workouts`: top-level workout session data.
-- `ingest_runs`: metadata and counters for each ingestion run.
+- `workouts`: top-level workout session data (including `total_distance_unit` and `total_energy_burned_unit`).
+- `ingest_runs`: metadata, counters, and `bundle_fingerprint` for each ingestion run.
+
+> Note: Schema `v1.1` rejects legacy `v1.0` databases with an actionable rebuild message; remove the old `.db` file and re-run `ahr ingest`.
 
 For exact agent operating rules, output shapes, SQL safety rules, and schema details, see [AGENTS.md](./AGENTS.md).
 

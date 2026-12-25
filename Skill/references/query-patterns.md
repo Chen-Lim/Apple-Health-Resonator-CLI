@@ -28,12 +28,12 @@ LIMIT 30
 ### Weekly average heart rate
 ```sql
 SELECT
-  strftime('%Y-W%W', start_date) AS week,
+  strftime(CAST(start_date AS TIMESTAMP), '%Y-W%W') AS week,
   ROUND(AVG(value_num), 1) AS avg_bpm,
   COUNT(*) AS readings
 FROM records
 WHERE record_type = 'HKQuantityTypeIdentifierHeartRate'
-GROUP BY strftime('%Y-W%W', start_date)
+GROUP BY week
 ORDER BY week DESC
 LIMIT 12
 ```
@@ -85,7 +85,15 @@ LIMIT 20
 
 ### Recent workouts with key stats
 ```sql
-SELECT workout_type, duration, duration_unit, total_distance, total_energy_burned, start_date
+SELECT
+  workout_type,
+  duration,
+  duration_unit,
+  total_distance,
+  total_distance_unit,
+  total_energy_burned,
+  total_energy_burned_unit,
+  start_date
 FROM workouts
 ORDER BY start_date DESC
 LIMIT 20
@@ -96,9 +104,10 @@ LIMIT 20
 SELECT
   workout_type,
   COUNT(*) AS sessions,
-  ROUND(SUM(duration), 1) AS total_duration,
-  ROUND(AVG(duration), 1) AS avg_duration,
-  ROUND(SUM(total_energy_burned), 0) AS total_calories
+  ROUND(SUM(duration), 1) AS total_duration_min,
+  ROUND(AVG(duration), 1) AS avg_duration_min,
+  ROUND(SUM(total_distance), 2) AS total_distance_km,
+  ROUND(SUM(total_energy_burned), 0) AS total_calories_kcal
 FROM workouts
 GROUP BY workout_type
 ORDER BY sessions DESC
@@ -106,7 +115,7 @@ ORDER BY sessions DESC
 
 ### Workouts in a date range
 ```sql
-SELECT workout_type, duration, total_distance, start_date
+SELECT workout_type, duration, duration_unit, total_distance, total_distance_unit, start_date
 FROM workouts
 WHERE start_date >= '2024-01-01T00:00:00Z'
   AND start_date <  '2024-04-01T00:00:00Z'
@@ -117,11 +126,11 @@ LIMIT 50
 ### Monthly workout frequency
 ```sql
 SELECT
-  strftime('%Y-%m', start_date) AS month,
+  substr(start_date, 1, 7) AS month,
   COUNT(*) AS sessions,
   workout_type
 FROM workouts
-GROUP BY strftime('%Y-%m', start_date), workout_type
+GROUP BY month, workout_type
 ORDER BY month DESC
 LIMIT 30
 ```
@@ -132,26 +141,37 @@ LIMIT 30
 
 ### Most recent ingest runs
 ```sql
-SELECT id, started_at, finished_at, input_path, records_inserted, workouts_inserted, records_skipped, errors_count
+SELECT
+  started_at,
+  finished_at,
+  input_path,
+  records_inserted,
+  workouts_inserted,
+  records_skipped,
+  errors_count,
+  schema_version,
+  bundle_fingerprint
 FROM ingest_runs
-ORDER BY id DESC
+ORDER BY started_at DESC
 LIMIT 10
 ```
 
 ### Check for ingest errors
 ```sql
-SELECT id, started_at, input_path, errors_count
+SELECT started_at, input_path, errors_count, bundle_fingerprint
 FROM ingest_runs
 WHERE errors_count > 0
-ORDER BY id DESC
+ORDER BY started_at DESC
 LIMIT 10
 ```
 
 ---
 
-## Common HKQuantityTypeIdentifier Values
+## Common HealthKit Type Identifiers
 
 Reference for writing `WHERE record_type = '...'` predicates:
+
+### Quantity Types (`value_num`)
 
 | Identifier | Meaning |
 |---|---|
@@ -167,7 +187,13 @@ Reference for writing `WHERE record_type = '...'` predicates:
 | `HKQuantityTypeIdentifierBodyMassIndex` | BMI |
 | `HKQuantityTypeIdentifierOxygenSaturation` | Blood oxygen (%) |
 | `HKQuantityTypeIdentifierRespiratoryRate` | Breaths per minute |
-| `HKQuantityTypeIdentifierSleepAnalysis` | Sleep analysis (value_text) |
-| `HKQuantityTypeIdentifierMindfulSession` | Mindfulness minutes |
+
+### Category Types (`value_text`)
+
+| Identifier | Meaning |
+|---|---|
+| `HKCategoryTypeIdentifierSleepAnalysis` | Sleep stages (`HKCategoryValueSleepAnalysis*`) |
+| `HKCategoryTypeIdentifierAppleStandHour` | Stand hours (`HKCategoryValueAppleStandHourStood` / `Idle`) |
+| `HKCategoryTypeIdentifierMindfulSession` | Mindfulness sessions (`HKCategoryValueNotApplicable`) |
 
 > Actual types present in your DB depend on what data was recorded. Always run `ahr inspect` or `ahr stats` first, or query `SELECT DISTINCT record_type FROM records` to see what's available.
