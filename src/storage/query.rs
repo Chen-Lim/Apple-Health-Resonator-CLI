@@ -24,7 +24,15 @@ pub fn fetch_inspect_summary(conn: &Connection) -> Result<InspectSummary> {
         conn.query_row("SELECT COUNT(*) FROM workouts", [], |row| row.get(0))?;
     let date_range = conn.query_row(
         r#"
-        SELECT MIN(start_date), MAX(end_date)
+        SELECT
+            COALESCE(
+                arg_min(start_date, TRY_CAST(start_date AS TIMESTAMPTZ)),
+                MIN(start_date)
+            ),
+            COALESCE(
+                arg_max(end_date, TRY_CAST(end_date AS TIMESTAMPTZ)),
+                MAX(end_date)
+            )
         FROM (
             SELECT start_date, end_date FROM records
             UNION ALL
@@ -123,8 +131,8 @@ pub fn fetch_stats_summary(conn: &Connection) -> Result<StatsSummary> {
     let recent_activity: bool = conn.query_row(
         r#"
         SELECT
-            EXISTS(SELECT 1 FROM records WHERE start_date >= ?)
-         OR EXISTS(SELECT 1 FROM workouts WHERE start_date >= ?)
+            EXISTS(SELECT 1 FROM records WHERE TRY_CAST(start_date AS TIMESTAMPTZ) >= CAST(? AS TIMESTAMPTZ))
+         OR EXISTS(SELECT 1 FROM workouts WHERE TRY_CAST(start_date AS TIMESTAMPTZ) >= CAST(? AS TIMESTAMPTZ))
         "#,
         [&recent_threshold, &recent_threshold],
         |row| row.get(0),
@@ -1118,5 +1126,48 @@ mod tests {
         assert!(ro
             .execute("INSERT INTO records VALUES ('hacked')", [])
             .is_err());
+    }
+
+    #[test]
+    fn inspect_date_range_orders_fractional_timestamps_chronologically() {
+        use crate::storage::schema::init_schema;
+
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        // Empty DB produces None date range.
+        let empty = fetch_inspect_summary(&conn).unwrap();
+        assert_eq!(empty.date_range.start, None);
+        assert_eq!(empty.date_range.end, None);
+
+        // Insert whole-second and fractional-second timestamps in the same second.
+        // Lexicographically `.500Z` < `Z`, but chronologically `Z` < `.500Z`.
+        conn.execute_batch(
+            r#"
+            INSERT INTO records (
+                record_type, value_text, value_num, unit, source_name,
+                start_date, end_date, dedupe_key
+            ) VALUES
+                ('HKQuantityTypeIdentifierHeartRate', '70', 70.0, 'count/min', 'Watch',
+                 '2024-03-01T08:00:00Z', '2024-03-01T08:00:00Z', 'k1'),
+                ('HKQuantityTypeIdentifierHeartRate', '72', 72.0, 'count/min', 'Watch',
+                 '2024-03-01T08:00:00.500Z', '2024-03-01T08:00:00.500Z', 'k2');
+            "#,
+        )
+        .unwrap();
+
+        let summary = fetch_inspect_summary(&conn).unwrap();
+        assert_eq!(
+            summary.date_range.start.as_deref(),
+            Some("2024-03-01T08:00:00Z")
+        );
+        assert_eq!(
+            summary.date_range.end.as_deref(),
+            Some("2024-03-01T08:00:00.500Z")
+        );
+
+        let stats = fetch_stats_summary(&conn).unwrap();
+        assert_eq!(stats.total_records, 2);
+        assert!(!stats.recent_activity);
     }
 }
