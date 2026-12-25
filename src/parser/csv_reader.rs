@@ -1,6 +1,6 @@
 use std::io::{BufRead, Read};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use csv::{ReaderBuilder, StringRecord};
 
 use crate::parser::xml_reader::XmlEntity;
@@ -24,20 +24,32 @@ enum CsvKind {
 }
 
 pub fn open_csv_stream<'a, R: BufRead + 'a>(mut reader: R, type_id: &str) -> Result<CsvStream<'a>> {
+    let kind = csv_kind_from_type_id(type_id);
+
     // SimpleHealthExportCSV prefixes every file with `sep=,` (Excel hint). Skip
-    // it; otherwise treat the line as the header row.
+    // it; otherwise treat the line as the header row. Empty files produce an
+    // empty stream rather than aborting an entire multi-file CSV bundle.
     let mut first_line = String::new();
     let bytes = reader
         .read_line(&mut first_line)
         .context("failed to read first line of csv")?;
     if bytes == 0 {
-        return Err(anyhow!("empty csv file"));
+        return Ok(CsvStream {
+            inner: ReaderBuilder::new()
+                .has_headers(true)
+                .flexible(true)
+                .from_reader(Box::new(std::io::empty())),
+            headers: Vec::new(),
+            record_buf: StringRecord::new(),
+            kind,
+        });
     }
-    let trimmed = first_line.trim_end_matches(['\r', '\n']);
+    let clean_first = first_line.strip_prefix('\u{feff}').unwrap_or(&first_line);
+    let trimmed = clean_first.trim_end_matches(['\r', '\n']);
     let body: Box<dyn Read + 'a> = if trimmed.eq_ignore_ascii_case("sep=,") {
         Box::new(reader)
     } else {
-        let cursor = std::io::Cursor::new(first_line.into_bytes());
+        let cursor = std::io::Cursor::new(clean_first.as_bytes().to_vec());
         Box::new(cursor.chain(reader))
     };
 
@@ -53,7 +65,16 @@ pub fn open_csv_stream<'a, R: BufRead + 'a>(mut reader: R, type_id: &str) -> Res
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
 
-    let kind = if let Some(activity) = type_id.strip_prefix("HKWorkoutActivityType") {
+    Ok(CsvStream {
+        inner: csv,
+        headers,
+        record_buf: StringRecord::new(),
+        kind,
+    })
+}
+
+fn csv_kind_from_type_id(type_id: &str) -> CsvKind {
+    if let Some(activity) = type_id.strip_prefix("HKWorkoutActivityType") {
         CsvKind::Workout {
             activity_type: activity.to_string(),
         }
@@ -61,14 +82,7 @@ pub fn open_csv_stream<'a, R: BufRead + 'a>(mut reader: R, type_id: &str) -> Res
         CsvKind::Record {
             type_id: type_id.to_string(),
         }
-    };
-
-    Ok(CsvStream {
-        inner: csv,
-        headers,
-        record_buf: StringRecord::new(),
-        kind,
-    })
+    }
 }
 
 impl CsvStream<'_> {
@@ -269,6 +283,34 @@ mod tests {
                 assert_eq!(m.get("value").unwrap(), "stood");
             }
             _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn tolerates_empty_sep_only_header_only_and_bom_csvs() {
+        for empty_case in [
+            &b""[..],
+            b"sep=,\n",
+            b"sep=,\r\n",
+            b"\xef\xbb\xbfsep=,\n",
+            b"sep=,\ntype,sourceName,startDate,endDate,value\n",
+            b"type,sourceName,startDate,endDate,value\n",
+        ] {
+            let mut s = open(empty_case, "HKQuantityTypeIdentifierHeartRate");
+            assert!(s.next_entity().unwrap().is_none());
+        }
+
+        // BOM before header without sep=, still parses cleanly.
+        let bom_csv = b"\xef\xbb\xbftype,sourceName,startDate,endDate,value\nHKQuantityTypeIdentifierHeartRate,Watch,2026-03-25 08:00:00 +0000,2026-03-25 08:00:00 +0000,72\n";
+        let mut s = open(bom_csv, "HKQuantityTypeIdentifierHeartRate");
+        let e = s.next_entity().unwrap().expect("row");
+        match e {
+            XmlEntity::Record(attrs) => {
+                let m: std::collections::HashMap<_, _> = attrs.into_iter().collect();
+                assert_eq!(m.get("value").unwrap(), "72");
+                assert_eq!(m.get("sourceName").unwrap(), "Watch");
+            }
+            _ => panic!("expected record"),
         }
     }
 }

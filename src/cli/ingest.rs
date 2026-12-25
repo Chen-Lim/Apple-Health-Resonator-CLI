@@ -31,7 +31,7 @@ pub struct IngestArgs {
     #[arg(
         long,
         default_value_t = false,
-        help = "Re-import a SimpleHealthExportCSV bundle even if its filename matches a previously successful ingest"
+        help = "Re-import a SimpleHealthExportCSV bundle bypassing both duplicate-bundle fingerprint and 7-day watermark checks"
     )]
     pub force: bool,
 }
