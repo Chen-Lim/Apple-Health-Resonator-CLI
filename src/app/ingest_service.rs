@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::domain::{
     IngestConfig, IngestRun, ParsedEntity, RawRecord, RawWorkout, Record, Workout,
 };
-use crate::infra::time::now_utc_rfc3339;
+use crate::infra::time::{is_rfc3339_at_or_before, now_utc_rfc3339};
 use crate::parser::csv_reader::open_csv_stream;
 use crate::parser::extractor::{extract, ExtractedRaw};
 use crate::parser::file_names::type_id_from_csv_filename;
@@ -178,13 +178,15 @@ pub fn run_ingest(config: IngestConfig) -> Result<IngestReport> {
         records_skipped: ingest_result.records_skipped,
         errors_count: ingest_result.errors_count,
         schema_version: schema_version().to_string(),
+        bundle_fingerprint: None,
     };
     conn.execute(
         r#"
         INSERT INTO ingest_runs (
             started_at, finished_at, input_path, records_inserted,
-            workouts_inserted, records_skipped, errors_count, schema_version
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            workouts_inserted, records_skipped, errors_count, schema_version,
+            bundle_fingerprint
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         "#,
         params![
             run.started_at,
@@ -195,6 +197,7 @@ pub fn run_ingest(config: IngestConfig) -> Result<IngestReport> {
             run.records_skipped,
             run.errors_count,
             run.schema_version,
+            run.bundle_fingerprint,
         ],
     )?;
 
@@ -327,11 +330,15 @@ impl WatermarkCache {
         if let Some(v) = self.records.get(record_type) {
             return Ok(v.clone());
         }
-        let v: Option<String> = conn.query_row(
-            "SELECT MAX(end_date) FROM records WHERE record_type = ?1",
-            params![record_type],
-            |row| row.get(0),
+        let mut stmt = conn.prepare(
+            "SELECT end_date FROM records WHERE record_type = ?1 \
+             ORDER BY TRY_CAST(end_date AS TIMESTAMPTZ) DESC NULLS LAST, end_date DESC LIMIT 1",
         )?;
+        let mut rows = stmt.query(params![record_type])?;
+        let v: Option<String> = match rows.next()? {
+            Some(row) => row.get(0)?,
+            None => None,
+        };
         self.records.insert(record_type.to_string(), v.clone());
         Ok(v)
     }
@@ -344,11 +351,15 @@ impl WatermarkCache {
         if let Some(v) = self.workouts.get(workout_type) {
             return Ok(v.clone());
         }
-        let v: Option<String> = conn.query_row(
-            "SELECT MAX(end_date) FROM workouts WHERE workout_type = ?1",
-            params![workout_type],
-            |row| row.get(0),
+        let mut stmt = conn.prepare(
+            "SELECT end_date FROM workouts WHERE workout_type = ?1 \
+             ORDER BY TRY_CAST(end_date AS TIMESTAMPTZ) DESC NULLS LAST, end_date DESC LIMIT 1",
         )?;
+        let mut rows = stmt.query(params![workout_type])?;
+        let v: Option<String> = match rows.next()? {
+            Some(row) => row.get(0)?,
+            None => None,
+        };
         self.workouts.insert(workout_type.to_string(), v.clone());
         Ok(v)
     }
@@ -373,26 +384,20 @@ fn run_ingest_csv_zip(
     let mut writer = BatchWriter::new(conn, batch_size)?;
 
     for idx in entry_indices {
-        let (name, data) = {
-            let mut entry = archive
-                .by_index(idx)
-                .map_err(anyhow::Error::from)
-                .context("failed to open csv entry from zip")?;
-            let name = match std::str::from_utf8(entry.name_raw()) {
-                Ok(s) => s.to_string(),
-                Err(_) => entry.name().to_string(),
-            };
-            let mut buf = Vec::with_capacity(entry.size() as usize);
-            std::io::copy(&mut entry, &mut buf)
-                .with_context(|| format!("failed to read csv entry {name}"))?;
-            (name, buf)
+        let entry = archive
+            .by_index(idx)
+            .map_err(anyhow::Error::from)
+            .context("failed to open csv entry from zip")?;
+        let name = match std::str::from_utf8(entry.name_raw()) {
+            Ok(s) => s.to_string(),
+            Err(_) => entry.name().to_string(),
         };
         let Some(type_id) = type_id_from_csv_filename(&name) else {
             continue;
         };
         files_processed += 1;
         process_csv_stream(
-            BufReader::new(std::io::Cursor::new(data)),
+            BufReader::new(entry),
             &type_id,
             &mut writer,
             &mut watermarks,
@@ -401,7 +406,8 @@ fn run_ingest_csv_zip(
             &mut processed,
             &mut errors_count,
             &mut rows_skipped_by_watermark,
-        )?;
+        )
+        .with_context(|| format!("failed to ingest csv entry {name}"))?;
     }
 
     writer.flush()?;
@@ -479,7 +485,7 @@ fn run_ingest_csv_dir(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_csv_stream<R: BufRead + 'static>(
+fn process_csv_stream<R: BufRead>(
     reader: R,
     type_id: &str,
     writer: &mut BatchWriter<'_>,
@@ -541,7 +547,7 @@ fn record_below_watermark(
 ) -> Result<bool> {
     let conn = writer.conn();
     let mark = watermarks.record_max(conn, &record.record_type)?;
-    Ok(matches!(mark, Some(ref m) if record.end_date.as_str() <= m.as_str()))
+    Ok(matches!(mark, Some(ref m) if is_rfc3339_at_or_before(&record.end_date, m)))
 }
 
 fn workout_below_watermark(
@@ -551,7 +557,7 @@ fn workout_below_watermark(
 ) -> Result<bool> {
     let conn = writer.conn();
     let mark = watermarks.workout_max(conn, &workout.workout_type)?;
-    Ok(matches!(mark, Some(ref m) if workout.end_date.as_str() <= m.as_str()))
+    Ok(matches!(mark, Some(ref m) if is_rfc3339_at_or_before(&workout.end_date, m)))
 }
 
 impl IngestErrorLogger {

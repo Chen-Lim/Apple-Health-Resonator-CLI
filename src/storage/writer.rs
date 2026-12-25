@@ -80,7 +80,9 @@ impl<'a> BatchWriter<'a> {
                     w.duration,
                     w.duration_unit,
                     w.total_distance,
+                    w.total_distance_unit,
                     w.total_energy_burned,
+                    w.total_energy_burned_unit,
                     w.source_name,
                     w.creation_date,
                     w.start_date,
@@ -160,13 +162,13 @@ fn merge_workouts(conn: &mut Connection) -> Result<i64> {
         r#"
         INSERT INTO workouts (
             workout_type, duration, duration_unit, total_distance,
-            total_energy_burned, source_name, creation_date,
-            start_date, end_date, dedupe_key
+            total_distance_unit, total_energy_burned, total_energy_burned_unit,
+            source_name, creation_date, start_date, end_date, dedupe_key
         )
         SELECT
             workout_type, duration, duration_unit, total_distance,
-            total_energy_burned, source_name, creation_date,
-            start_date, end_date, dedupe_key
+            total_distance_unit, total_energy_burned, total_energy_burned_unit,
+            source_name, creation_date, start_date, end_date, dedupe_key
         FROM (
             SELECT s.*, ROW_NUMBER() OVER (PARTITION BY s.dedupe_key ORDER BY s.start_date) AS rn
             FROM workouts_staging s

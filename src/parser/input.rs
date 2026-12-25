@@ -29,8 +29,8 @@ pub(crate) fn open_input(path: &Path) -> Result<InputSource> {
         return open_csv_dir(path);
     }
     match path.extension().and_then(|ext| ext.to_str()) {
-        Some("xml") => open_xml(path),
-        Some("zip") => open_zip(path),
+        Some(ext) if ext.eq_ignore_ascii_case("xml") => open_xml(path),
+        Some(ext) if ext.eq_ignore_ascii_case("zip") => open_zip(path),
         _ => Err(anyhow!("unsupported input format: {}", path.display())),
     }
 }
@@ -107,4 +107,42 @@ fn open_csv_dir(dir: &Path) -> Result<InputSource> {
     }
     csv_files.sort();
     Ok(InputSource::CsvDir { csv_files })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    #[test]
+    fn opens_uppercase_xml_and_zip_extensions() {
+        let dir = tempdir().unwrap();
+
+        let xml_path = dir.path().join("EXPORT.XML");
+        std::fs::write(&xml_path, "<HealthData/>").unwrap();
+        assert!(matches!(
+            open_input(&xml_path).unwrap(),
+            InputSource::Xml(_)
+        ));
+
+        let zip_path = dir.path().join("EXPORT.ZIP");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("apple_health_export/export.xml", options)
+                .unwrap();
+            zip.write_all(b"<HealthData/>").unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(matches!(
+            open_input(&zip_path).unwrap(),
+            InputSource::Zip { .. }
+        ));
+
+        let bad_path = dir.path().join("notes.TXT");
+        std::fs::write(&bad_path, "hello").unwrap();
+        assert!(open_input(&bad_path).is_err());
+    }
 }

@@ -11,8 +11,8 @@ use crate::parser::xml_reader::XmlEntity;
 ///
 /// `type_id` is the HealthKit identifier carried by the file name, e.g.
 /// `HKQuantityTypeIdentifierHeartRate` or `HKWorkoutActivityTypeSwimming`.
-pub struct CsvStream {
-    inner: csv::Reader<Box<dyn Read>>,
+pub struct CsvStream<'a> {
+    inner: csv::Reader<Box<dyn Read + 'a>>,
     headers: Vec<String>,
     record_buf: StringRecord,
     kind: CsvKind,
@@ -23,7 +23,7 @@ enum CsvKind {
     Workout { activity_type: String },
 }
 
-pub fn open_csv_stream<R: BufRead + 'static>(mut reader: R, type_id: &str) -> Result<CsvStream> {
+pub fn open_csv_stream<'a, R: BufRead + 'a>(mut reader: R, type_id: &str) -> Result<CsvStream<'a>> {
     // SimpleHealthExportCSV prefixes every file with `sep=,` (Excel hint). Skip
     // it; otherwise treat the line as the header row.
     let mut first_line = String::new();
@@ -34,7 +34,7 @@ pub fn open_csv_stream<R: BufRead + 'static>(mut reader: R, type_id: &str) -> Re
         return Err(anyhow!("empty csv file"));
     }
     let trimmed = first_line.trim_end_matches(['\r', '\n']);
-    let body: Box<dyn Read> = if trimmed.eq_ignore_ascii_case("sep=,") {
+    let body: Box<dyn Read + 'a> = if trimmed.eq_ignore_ascii_case("sep=,") {
         Box::new(reader)
     } else {
         let cursor = std::io::Cursor::new(first_line.into_bytes());
@@ -71,7 +71,7 @@ pub fn open_csv_stream<R: BufRead + 'static>(mut reader: R, type_id: &str) -> Re
     })
 }
 
-impl CsvStream {
+impl CsvStream<'_> {
     pub fn next_entity(&mut self) -> Result<Option<XmlEntity>> {
         let has = self
             .inner
@@ -119,7 +119,7 @@ fn workout_attrs(
     headers: &[String],
     row: &StringRecord,
 ) -> Vec<(String, String)> {
-    let mut attrs = Vec::with_capacity(headers.len() + 1);
+    let mut attrs = Vec::with_capacity(headers.len() + 3);
     attrs.push((
         "workoutActivityType".to_string(),
         format!("HKWorkoutActivityType{activity_type}"),
@@ -131,15 +131,28 @@ fn workout_attrs(
             continue;
         }
         match header.as_str() {
-            "duration" | "durationUnit" | "sourceName" | "creationDate" | "startDate"
+            "duration"
+            | "durationUnit"
+            | "totalDistanceUnit"
+            | "totalEnergyBurnedUnit"
+            | "sourceName"
+            | "creationDate"
+            | "startDate"
             | "endDate" => {
                 attrs.push((header.clone(), value.to_string()));
             }
             // CSV embeds units inside the value (e.g. "96.8736 kcal", "800 m");
-            // strip the unit so normalizer sees a parseable number.
-            "totalEnergyBurned" | "totalDistance" => {
-                let numeric = value.split_whitespace().next().unwrap_or(value);
-                attrs.push((header.clone(), numeric.to_string()));
+            // split numeric part and unit so normalizer can convert units accurately.
+            "totalEnergyBurned" => {
+                push_value_and_unit(
+                    &mut attrs,
+                    "totalEnergyBurned",
+                    "totalEnergyBurnedUnit",
+                    value,
+                );
+            }
+            "totalDistance" => {
+                push_value_and_unit(&mut attrs, "totalDistance", "totalDistanceUnit", value);
             }
             _ => {}
         }
@@ -147,13 +160,39 @@ fn workout_attrs(
     attrs
 }
 
+fn push_value_and_unit(
+    attrs: &mut Vec<(String, String)>,
+    value_key: &str,
+    unit_key: &str,
+    raw: &str,
+) {
+    let (numeric, unit) = split_value_and_unit(raw);
+    if !numeric.is_empty() {
+        attrs.push((value_key.to_string(), numeric.to_string()));
+    }
+    if let Some(u) = unit {
+        attrs.push((unit_key.to_string(), u.to_string()));
+    }
+}
+
+fn split_value_and_unit(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = raw.trim();
+    match trimmed.split_once(char::is_whitespace) {
+        Some((numeric, rest)) => {
+            let unit = rest.trim();
+            (numeric, (!unit.is_empty()).then_some(unit))
+        }
+        None => (trimmed, None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{BufReader, Cursor};
 
-    fn open(bytes: &[u8], type_id: &str) -> CsvStream {
-        open_csv_stream(BufReader::new(Cursor::new(bytes.to_vec())), type_id).unwrap()
+    fn open<'a>(bytes: &'a [u8], type_id: &str) -> CsvStream<'a> {
+        open_csv_stream(BufReader::new(Cursor::new(bytes)), type_id).unwrap()
     }
 
     #[test]
@@ -189,7 +228,31 @@ mod tests {
                 assert_eq!(m.get("duration").unwrap(), "1589.16");
                 assert_eq!(m.get("durationUnit").unwrap(), "sec");
                 assert_eq!(m.get("totalEnergyBurned").unwrap(), "96.8736");
+                assert_eq!(m.get("totalEnergyBurnedUnit").unwrap(), "kcal");
                 assert_eq!(m.get("totalDistance").unwrap(), "800");
+                assert_eq!(m.get("totalDistanceUnit").unwrap(), "m");
+            }
+            _ => panic!("expected workout"),
+        }
+    }
+
+    #[test]
+    fn streams_non_static_borrowed_reader_without_buffering_whole_entry() {
+        let owned = String::from(
+            "sep=,\ntype,sourceName,startDate,endDate,duration,durationUnit,totalEnergyBurned,totalDistance\n\
+             HKWorkoutTypeIdentifier,Watch,2026-04-02 05:36:25 +0000,2026-04-02 06:02:54 +0000,1589.16,sec,405.3 kJ,5.5\n",
+        );
+        let borrowed: &[u8] = owned.as_bytes();
+        let mut stream =
+            open_csv_stream(BufReader::new(borrowed), "HKWorkoutActivityTypeRunning").unwrap();
+        let e = stream.next_entity().unwrap().expect("row");
+        match e {
+            XmlEntity::Workout(attrs) => {
+                let m: std::collections::HashMap<_, _> = attrs.into_iter().collect();
+                assert_eq!(m.get("totalEnergyBurned").unwrap(), "405.3");
+                assert_eq!(m.get("totalEnergyBurnedUnit").unwrap(), "kJ");
+                assert_eq!(m.get("totalDistance").unwrap(), "5.5");
+                assert!(!m.contains_key("totalDistanceUnit"));
             }
             _ => panic!("expected workout"),
         }
