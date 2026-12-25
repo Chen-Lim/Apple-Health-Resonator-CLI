@@ -417,7 +417,8 @@ fn bundle_already_ingested(conn: &duckdb::Connection, fingerprint: &str) -> Resu
         "SELECT EXISTS(\
             SELECT 1 FROM ingest_runs \
             WHERE bundle_fingerprint = ?1 \
-              AND (records_inserted > 0 OR workouts_inserted > 0)\
+              AND finished_at IS NOT NULL \
+              AND (records_inserted > 0 OR workouts_inserted > 0 OR errors_count = 0)\
         )",
         params![fingerprint],
         |row| row.get(0),
@@ -1084,5 +1085,52 @@ mod tests {
         assert_eq!(staging_count, 0);
         assert_eq!(run_count, 1);
         assert_eq!(max_end, "2026-04-01T08:00:00Z");
+    }
+
+    #[test]
+    fn zero_insert_completed_bundle_short_circuits_on_replay() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("zero_insert_fp.db");
+
+        // 1. Seed DB from XML (bundle_fingerprint = NULL) with the exact row the CSV contains.
+        let seed_xml = dir.path().join("seed.xml");
+        std::fs::write(
+            &seed_xml,
+            r#"<HealthData>
+              <Record type="HKQuantityTypeIdentifierStepCount" sourceName="iPhone" value="100" unit="count"
+                      startDate="2026-04-21 08:00:00 +0000" endDate="2026-04-21 08:01:00 +0000"/>
+            </HealthData>"#,
+        )
+        .unwrap();
+        let seed = run_ingest(ingest_config(seed_xml, db_path.clone(), false)).unwrap();
+        assert_eq!(seed.records_inserted, 1);
+
+        // 2. First CSV import contains only the already-present row: inserts 0, dedupes 1,
+        //    commits cleanly with `bundle_fingerprint` recorded.
+        let csv_dir = dir.path().join("replay_dir");
+        std::fs::create_dir(&csv_dir).unwrap();
+        write_csv(
+            &csv_dir,
+            "HKQuantityTypeIdentifierStepCount_2026-04-21_12-00-00_SimpleHealthExportCSV.csv",
+            "sep=,\ntype,sourceName,startDate,endDate,unit,value\n\
+             HKQuantityTypeIdentifierStepCount,iPhone,2026-04-21 08:00:00 +0000,2026-04-21 08:01:00 +0000,count,100.0\n",
+        );
+        let first_csv = run_ingest(ingest_config(csv_dir.clone(), db_path.clone(), false)).unwrap();
+        assert!(!first_csv.archive_already_ingested);
+        assert_eq!(first_csv.records_inserted, 0);
+        assert_eq!(first_csv.records_skipped, 1);
+        assert_eq!(first_csv.errors_count, 0);
+
+        // 3. Replaying the exact same CSV bundle MUST short-circuit without rescanning
+        //    or adding another ingest_runs row.
+        let second_csv = run_ingest(ingest_config(csv_dir, db_path.clone(), false)).unwrap();
+        assert!(second_csv.archive_already_ingested);
+        assert_eq!(second_csv.files_processed, 0);
+
+        let run_count: i64 = open_db_rw(&db_path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM ingest_runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(run_count, 2);
     }
 }
