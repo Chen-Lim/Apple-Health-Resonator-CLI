@@ -19,7 +19,7 @@ use crate::parser::file_names::type_id_from_csv_filename;
 use crate::parser::input::{open_input, InputSource};
 use crate::parser::normalizer::normalize;
 use crate::parser::xml_reader::XmlStream;
-use crate::storage::connection::open_db;
+use crate::storage::connection::open_db_rw;
 use crate::storage::schema::{init_schema, schema_version};
 use crate::storage::writer::BatchWriter;
 
@@ -89,7 +89,7 @@ pub fn run_ingest(config: IngestConfig) -> Result<IngestReport> {
     let started_at = now_utc_rfc3339();
     let timer = Instant::now();
     let input = open_input(&config.input_path)?;
-    let mut conn = open_db(&config.db_path)?;
+    let mut conn = open_db_rw(&config.db_path)?;
     init_schema(&conn)?;
 
     let progress = if config.quiet {
