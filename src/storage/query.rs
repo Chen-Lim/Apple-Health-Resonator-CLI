@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 
 use anyhow::{anyhow, bail, Result};
-use chrono::{Duration, Utc};
-use duckdb::types::ValueRef;
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, SecondsFormat, Utc};
+use duckdb::types::{TimeUnit, ValueRef};
 use duckdb::Connection;
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
 
 use crate::domain::{DateRange, InspectSummary, SourceCount, StatsSummary, TypeCount};
 
@@ -151,7 +151,7 @@ pub fn run_select_query(
     // DuckDB only resolves the result schema once the query has executed, so we
     // pull column names through `Rows::as_ref()` after `query()` rather than
     // off the prepared statement.
-    let column_names: Vec<String> = match rows.as_ref() {
+    let raw_column_names: Vec<String> = match rows.as_ref() {
         Some(s) => s
             .column_names()
             .into_iter()
@@ -159,20 +159,42 @@ pub fn run_select_query(
             .collect(),
         None => Vec::new(),
     };
+    let column_names = disambiguate_column_names(raw_column_names);
 
     let mut results = Vec::new();
-    while let Some(row) = rows.next()? {
-        if results.len() >= limit {
+    while results.len() < limit {
+        let Some(row) = rows.next()? else {
             break;
-        }
-        let mut object = BTreeMap::new();
+        };
+        let mut object = Map::with_capacity(column_names.len());
         for (idx, name) in column_names.iter().enumerate() {
             let value = value_ref_to_json(row.get_ref(idx)?);
             object.insert(name.clone(), value);
         }
-        results.push(object.into_iter().collect());
+        results.push(object);
     }
     Ok(results)
+}
+
+fn disambiguate_column_names(raw_names: Vec<String>) -> Vec<String> {
+    let mut used = HashSet::with_capacity(raw_names.len());
+    let mut result = Vec::with_capacity(raw_names.len());
+    for name in raw_names {
+        if used.insert(name.clone()) {
+            result.push(name);
+        } else {
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!("{name}_{suffix}");
+                if used.insert(candidate.clone()) {
+                    result.push(candidate);
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+    }
+    result
 }
 
 fn value_ref_to_json(value: ValueRef<'_>) -> Value {
@@ -183,17 +205,143 @@ fn value_ref_to_json(value: ValueRef<'_>) -> Value {
         ValueRef::SmallInt(v) => Value::from(v as i64),
         ValueRef::Int(v) => Value::from(v as i64),
         ValueRef::BigInt(v) => Value::from(v),
-        ValueRef::HugeInt(v) => Value::from(v.to_string()),
+        ValueRef::HugeInt(v) => match i64::try_from(v) {
+            Ok(n) => Value::from(n),
+            Err(_) => Value::from(v.to_string()),
+        },
         ValueRef::UTinyInt(v) => Value::from(v as u64),
         ValueRef::USmallInt(v) => Value::from(v as u64),
         ValueRef::UInt(v) => Value::from(v as u64),
         ValueRef::UBigInt(v) => Value::from(v),
-        ValueRef::Float(v) => Value::from(v as f64),
-        ValueRef::Double(v) => Value::from(v),
+        ValueRef::Float(v) => finite_f64_to_json(f64::from(v)),
+        ValueRef::Double(v) => finite_f64_to_json(v),
+        ValueRef::Decimal(d) => {
+            let s = d.to_string();
+            serde_json::from_str::<Value>(&s).unwrap_or_else(|_| Value::from(s))
+        }
+        ValueRef::Date32(days) => Value::from(format_date32(days)),
+        ValueRef::Timestamp(unit, val) => Value::from(format_timestamp(unit, val)),
+        ValueRef::Time64(unit, val) => Value::from(format_time64(unit, val)),
+        ValueRef::Interval {
+            months,
+            days,
+            nanos,
+        } => Value::from(format_interval(months, days, nanos)),
         ValueRef::Text(bytes) => Value::from(String::from_utf8_lossy(bytes).into_owned()),
         ValueRef::Blob(bytes) => Value::from(hex::encode(bytes)),
         other => Value::from(format!("{:?}", other)),
     }
+}
+
+fn finite_f64_to_json(v: f64) -> Value {
+    if v.is_finite() {
+        Number::from_f64(v)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    }
+}
+
+fn format_date32(days: i32) -> String {
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("unix epoch is valid");
+    epoch
+        .checked_add_signed(Duration::days(i64::from(days)))
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| format!("Date32({days})"))
+}
+
+fn format_timestamp(unit: TimeUnit, val: i64) -> String {
+    let dt = match unit {
+        TimeUnit::Second => DateTime::<Utc>::from_timestamp(val, 0),
+        TimeUnit::Millisecond => DateTime::<Utc>::from_timestamp_millis(val),
+        TimeUnit::Microsecond => DateTime::<Utc>::from_timestamp_micros(val),
+        TimeUnit::Nanosecond => Some(DateTime::<Utc>::from_timestamp_nanos(val)),
+    };
+    match dt {
+        Some(dt) => dt.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+        None => format!("Timestamp({unit:?}, {val})"),
+    }
+}
+
+fn format_time64(unit: TimeUnit, val: i64) -> String {
+    let total_nanos = match unit {
+        TimeUnit::Second => u64::try_from(val)
+            .ok()
+            .and_then(|v| v.checked_mul(1_000_000_000)),
+        TimeUnit::Millisecond => u64::try_from(val)
+            .ok()
+            .and_then(|v| v.checked_mul(1_000_000)),
+        TimeUnit::Microsecond => u64::try_from(val).ok().and_then(|v| v.checked_mul(1_000)),
+        TimeUnit::Nanosecond => u64::try_from(val).ok(),
+    };
+    if let Some(nanos) = total_nanos {
+        let secs = (nanos / 1_000_000_000) as u32;
+        let subsec_nanos = (nanos % 1_000_000_000) as u32;
+        if let Some(time) = NaiveTime::from_num_seconds_from_midnight_opt(secs, subsec_nanos) {
+            if subsec_nanos == 0 {
+                return time.format("%H:%M:%S").to_string();
+            }
+            if subsec_nanos.is_multiple_of(1_000) {
+                let micros = subsec_nanos / 1_000;
+                return format!("{}.{:06}", time.format("%H:%M:%S"), micros);
+            }
+            return format!("{}.{:09}", time.format("%H:%M:%S"), subsec_nanos);
+        }
+    }
+    format!("Time64({unit:?}, {val})")
+}
+
+fn format_interval(months: i32, days: i32, nanos: i64) -> String {
+    let mut parts = Vec::new();
+    let years = months / 12;
+    let rem_months = months % 12;
+    if years != 0 {
+        let unit = if years.unsigned_abs() == 1 {
+            "year"
+        } else {
+            "years"
+        };
+        parts.push(format!("{years} {unit}"));
+    }
+    if rem_months != 0 {
+        let unit = if rem_months.unsigned_abs() == 1 {
+            "month"
+        } else {
+            "months"
+        };
+        parts.push(format!("{rem_months} {unit}"));
+    }
+    if days != 0 {
+        let unit = if days.unsigned_abs() == 1 {
+            "day"
+        } else {
+            "days"
+        };
+        parts.push(format!("{days} {unit}"));
+    }
+    if nanos != 0 || parts.is_empty() {
+        let sign = if nanos < 0 { "-" } else { "" };
+        let abs_nanos = nanos.unsigned_abs();
+        let total_secs = abs_nanos / 1_000_000_000;
+        let subsec_nanos = abs_nanos % 1_000_000_000;
+        let hours = total_secs / 3600;
+        let minutes = (total_secs % 3600) / 60;
+        let seconds = total_secs % 60;
+        if subsec_nanos == 0 {
+            parts.push(format!("{sign}{hours:02}:{minutes:02}:{seconds:02}"));
+        } else if subsec_nanos.is_multiple_of(1_000) {
+            let micros = subsec_nanos / 1_000;
+            parts.push(format!(
+                "{sign}{hours:02}:{minutes:02}:{seconds:02}.{micros:06}"
+            ));
+        } else {
+            parts.push(format!(
+                "{sign}{hours:02}:{minutes:02}:{seconds:02}.{subsec_nanos:09}"
+            ));
+        }
+    }
+    parts.join(" ")
 }
 
 /// Tokens that may not appear anywhere in user-supplied SQL.
@@ -601,5 +749,158 @@ mod tests {
     fn allows_forbidden_word_inside_string_literal_and_utf8() {
         validate_select_sql("SELECT 'INSERT into thing' AS s").unwrap();
         validate_select_sql("SELECT '我的 iPhone' AS 设备 FROM records").unwrap();
+    }
+
+    #[test]
+    fn preserves_column_order_and_disambiguates_duplicates() {
+        let conn = Connection::open_in_memory().unwrap();
+        let rows = run_select_query(&conn, "SELECT 1 AS z, 2 AS a, 3 AS m", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        let keys: Vec<&str> = rows[0].keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["z", "a", "m"]);
+        assert_eq!(
+            serde_json::to_string(&rows).unwrap(),
+            r#"[{"z":1,"a":2,"m":3}]"#
+        );
+
+        let dup_rows =
+            run_select_query(&conn, "SELECT 1 AS a, 2 AS a, 3 AS a_2, 4 AS a", 10).unwrap();
+        assert_eq!(dup_rows.len(), 1);
+        let dup_keys: Vec<&str> = dup_rows[0].keys().map(String::as_str).collect();
+        assert_eq!(dup_keys, vec!["a", "a_2", "a_2_2", "a_3"]);
+        assert_eq!(
+            serde_json::to_string(&dup_rows).unwrap(),
+            r#"[{"a":1,"a_2":2,"a_2_2":3,"a_3":4}]"#
+        );
+    }
+
+    #[test]
+    fn enforces_limit_including_zero() {
+        let conn = Connection::open_in_memory().unwrap();
+        let zero_rows = run_select_query(&conn, "SELECT i FROM range(5) t(i)", 0).unwrap();
+        assert!(zero_rows.is_empty());
+
+        let two_rows = run_select_query(&conn, "SELECT i FROM range(5) t(i)", 2).unwrap();
+        assert_eq!(two_rows.len(), 2);
+        assert_eq!(two_rows[0].get("i"), Some(&Value::from(0)));
+        assert_eq!(two_rows[1].get("i"), Some(&Value::from(1)));
+    }
+
+    #[test]
+    fn serializes_derived_duckdb_types_accurately() {
+        let conn = Connection::open_in_memory().unwrap();
+        let sql = r#"
+            SELECT
+                SUM(v) AS sum_hugeint_fits_i64,
+                CAST('170141183460469231731687303715884105727' AS HUGEINT) AS hugeint_overflow,
+                CAST(123.45 AS DECIMAL(10, 2)) AS dec_val,
+                CAST(42 AS DECIMAL(10, 0)) AS dec_int,
+                DATE '2024-03-01' AS d_post,
+                DATE '1969-12-31' AS d_pre,
+                TIMESTAMP '2024-03-01 12:34:56' AS ts_sec,
+                TIMESTAMP '2024-03-01 12:34:56.123456' AS ts_us,
+                TIME '08:30:00' AS t_sec,
+                TIME '08:30:15.250000' AS t_us,
+                INTERVAL '1 year 2 months 3 days 4 hours 5 minutes 6 seconds' AS iv_full,
+                INTERVAL '0 seconds' AS iv_zero,
+                INTERVAL '-1 hour 30 minutes' AS iv_neg,
+                CAST('NaN' AS DOUBLE) AS nan_double,
+                CAST('Infinity' AS DOUBLE) AS inf_double,
+                CAST('-Infinity' AS FLOAT) AS neg_inf_float
+            FROM (VALUES (10::BIGINT), (20::BIGINT)) t(v)
+        "#;
+        let rows = run_select_query(&conn, sql, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+
+        assert_eq!(
+            row.get("sum_hugeint_fits_i64").and_then(Value::as_i64),
+            Some(30)
+        );
+        assert_eq!(
+            row.get("hugeint_overflow"),
+            Some(&Value::from("170141183460469231731687303715884105727"))
+        );
+        assert_eq!(row.get("dec_val").and_then(Value::as_f64), Some(123.45));
+        assert!(row.get("dec_val").is_some_and(Value::is_number));
+        assert_eq!(row.get("dec_int").and_then(Value::as_i64), Some(42));
+        assert_eq!(row.get("d_post"), Some(&Value::from("2024-03-01")));
+        assert_eq!(row.get("d_pre"), Some(&Value::from("1969-12-31")));
+        assert_eq!(
+            row.get("ts_sec"),
+            Some(&Value::from("2024-03-01T12:34:56Z"))
+        );
+        assert_eq!(
+            row.get("ts_us"),
+            Some(&Value::from("2024-03-01T12:34:56.123456Z"))
+        );
+        assert_eq!(row.get("t_sec"), Some(&Value::from("08:30:00")));
+        assert_eq!(row.get("t_us"), Some(&Value::from("08:30:15.250000")));
+        assert_eq!(
+            row.get("iv_full"),
+            Some(&Value::from("1 year 2 months 3 days 04:05:06"))
+        );
+        assert_eq!(row.get("iv_zero"), Some(&Value::from("00:00:00")));
+        assert_eq!(row.get("iv_neg"), Some(&Value::from("-00:30:00")));
+        assert_eq!(row.get("nan_double"), Some(&Value::Null));
+        assert_eq!(row.get("inf_double"), Some(&Value::Null));
+        assert_eq!(row.get("neg_inf_float"), Some(&Value::Null));
+
+        // Direct checks for additional TimeUnit variants.
+        assert_eq!(
+            value_ref_to_json(ValueRef::Timestamp(TimeUnit::Second, 0)),
+            Value::from("1970-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            value_ref_to_json(ValueRef::Timestamp(TimeUnit::Millisecond, 1_500)),
+            Value::from("1970-01-01T00:00:01.500Z")
+        );
+        assert_eq!(
+            value_ref_to_json(ValueRef::Timestamp(TimeUnit::Nanosecond, 1_000_000_123)),
+            Value::from("1970-01-01T00:00:01.000000123Z")
+        );
+        assert_eq!(value_ref_to_json(ValueRef::Float(f32::NAN)), Value::Null);
+    }
+
+    #[test]
+    fn ro_connection_blocks_read_text_and_allows_replace_function() {
+        use crate::storage::connection::{open_db_ro, open_db_rw};
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("sandbox.db");
+        let secret_file = dir.path().join("secret.txt");
+        std::fs::write(&secret_file, "sensitive-content").unwrap();
+
+        {
+            let rw = open_db_rw(&db_path).unwrap();
+            rw.execute_batch(
+                "CREATE TABLE records (record_type VARCHAR); \
+                 INSERT INTO records VALUES ('HKQuantityTypeIdentifierStepCount');",
+            )
+            .unwrap();
+        }
+
+        let ro = open_db_ro(&db_path).unwrap();
+
+        // REPLACE() scalar function works end-to-end on read-only connection.
+        let rows = run_select_query(
+            &ro,
+            "SELECT REPLACE(record_type, 'HKQuantityTypeIdentifier', '') AS metric FROM records LIMIT 5",
+            10,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("metric"), Some(&Value::from("StepCount")));
+
+        // Engine-level read-only sandbox rejects read_text() even though it starts with SELECT.
+        let escaped_path = secret_file.to_string_lossy().replace('\'', "''");
+        let sql = format!("SELECT content FROM read_text('{escaped_path}') LIMIT 1");
+        assert!(run_select_query(&ro, &sql, 10).is_err());
+
+        // Engine-level read-only sandbox rejects writes even if someone bypasses validation.
+        assert!(ro
+            .execute("INSERT INTO records VALUES ('hacked')", [])
+            .is_err());
     }
 }
