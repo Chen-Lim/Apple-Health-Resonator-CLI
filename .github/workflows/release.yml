@@ -35,15 +35,16 @@ jobs:
 
       - name: Resolve release metadata
         id: meta
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         shell: bash
         run: |
           set -euo pipefail
 
-          cargo_version="$(grep '^version = ' Cargo.toml | head -n 1 | cut -d '"' -f2)"
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             release_tag="${GITHUB_REF_NAME}"
           else
-            release_tag="${{ inputs.release_tag }}"
+            release_tag="${INPUT_RELEASE_TAG}"
           fi
 
           if [[ -z "${release_tag}" ]]; then
@@ -56,6 +57,16 @@ jobs:
             exit 1
           fi
 
+          if [[ "${GITHUB_REF_TYPE:-}" != "tag" ]]; then
+            if ! git ls-remote --exit-code --tags origin "refs/tags/${release_tag}" >/dev/null; then
+              echo "Tag ${release_tag} does not exist on origin." >&2
+              exit 1
+            fi
+            git fetch --no-tags --depth=1 origin "refs/tags/${release_tag}:refs/tags/${release_tag}"
+            git checkout --detach "refs/tags/${release_tag}"
+          fi
+
+          cargo_version="$(grep '^version = ' Cargo.toml | head -n 1 | cut -d '"' -f2)"
           tag_version="${release_tag#v}"
           if [[ "${cargo_version}" != "${tag_version}" ]]; then
             echo "Cargo.toml version ${cargo_version} does not match release tag ${release_tag}" >&2
@@ -80,6 +91,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ env.TARGET_TRIPLE }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run tests
+        run: cargo test --locked
 
       - name: Build Apple Silicon binary
         run: cargo build --locked --release --target ${{ env.TARGET_TRIPLE }} --bin ${{ env.BIN_NAME }}
@@ -157,20 +171,6 @@ jobs:
             "${{ steps.assets.outputs.release_dir }}/SHA256SUMS#SHA256SUMS" \
             --clobber
 
-      - name: Write release summary
-        shell: bash
-        run: |
-          {
-            echo "## Release Published"
-            echo
-            echo "- Release tag: \`${{ steps.meta.outputs.release_tag }}\`"
-            echo "- Cargo.toml version: \`${{ steps.meta.outputs.cargo_version }}\`"
-            echo "- Binary asset: \`${BIN_ASSET_NAME}\`"
-            echo "- Binary sha256: \`${{ steps.assets.outputs.binary_sha }}\`"
-            echo
-            echo "Homebrew tap update dispatched automatically."
-          } >> "${GITHUB_STEP_SUMMARY}"
-
       - name: Dispatch Homebrew tap update
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -186,3 +186,17 @@ jobs:
                 \"binary_sha256\": \"${{ steps.assets.outputs.binary_sha }}\"
               }
             }"
+
+      - name: Write release summary
+        shell: bash
+        run: |
+          {
+            echo "## Release Published"
+            echo
+            echo "- Release tag: \`${{ steps.meta.outputs.release_tag }}\`"
+            echo "- Cargo.toml version: \`${{ steps.meta.outputs.cargo_version }}\`"
+            echo "- Binary asset: \`${BIN_ASSET_NAME}\`"
+            echo "- Binary sha256: \`${{ steps.assets.outputs.binary_sha }}\`"
+            echo
+            echo "Homebrew tap update dispatched automatically."
+          } >> "${GITHUB_STEP_SUMMARY}"
